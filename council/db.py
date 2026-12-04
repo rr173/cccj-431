@@ -149,6 +149,70 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL,
     payload TEXT NOT NULL
 );
+
+-- ============ 合同付款与对账 ============
+-- 共用资金账户：quota 为总额度（整数分）。已付/待确认均由
+-- payment_details 的终态实时汇总，不另存冗余余额，避免对账偏差。
+CREATE TABLE IF NOT EXISTS fund_accounts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    quota INTEGER NOT NULL CHECK (quota >= 0),
+    created_at TEXT NOT NULL
+);
+
+-- 执行合同：只能挂在已开票且 passed=1 的子案条款上；
+-- 承诺金额一律整数分。status=open 可请款，closed 停止新请款并释放未请款承诺。
+CREATE TABLE IF NOT EXISTS contracts (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    clause_id TEXT NOT NULL REFERENCES clauses(id),
+    payee TEXT NOT NULL,
+    commitment INTEGER NOT NULL CHECK (commitment > 0),
+    status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+    released_unrequested INTEGER NOT NULL DEFAULT 0 CHECK (released_unrequested >= 0),
+    created_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_contracts_case ON contracts(case_id);
+CREATE INDEX IF NOT EXISTS idx_contracts_status ON contracts(status);
+
+-- 每份合同允许调配的账户集合（登记时固定；未请款承诺可在其中任意调配）
+CREATE TABLE IF NOT EXISTS contract_accounts (
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    account_id TEXT NOT NULL REFERENCES fund_accounts(id),
+    PRIMARY KEY (contract_id, account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_contract_accounts_account ON contract_accounts(account_id);
+
+-- 请款指令：(合同, 请求编号) 唯一，是调用方的幂等键；
+-- 同号同额重送取回原指令，同号异额拒绝。
+CREATE TABLE IF NOT EXISTS payment_instructions (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    request_no TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    created_at TEXT NOT NULL,
+    UNIQUE (contract_id, request_no)
+);
+CREATE INDEX IF NOT EXISTS idx_instructions_contract ON payment_instructions(contract_id);
+
+-- 指令的付款明细：发出时分摊到账户即固定；status 为财务回报的终态。
+-- pending=已发待确认（计入账户待确认款）；success=已付；failed=失败（释放）。
+CREATE TABLE IF NOT EXISTS payment_details (
+    id TEXT PRIMARY KEY,
+    instruction_id TEXT NOT NULL REFERENCES payment_instructions(id),
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    line_no INTEGER NOT NULL,
+    account_id TEXT NOT NULL REFERENCES fund_accounts(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'success', 'failed')),
+    created_at TEXT NOT NULL,
+    reported_at TEXT,
+    UNIQUE (instruction_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS idx_details_account ON payment_details(account_id);
+CREATE INDEX IF NOT EXISTS idx_details_contract ON payment_details(contract_id);
+CREATE INDEX IF NOT EXISTS idx_details_status ON payment_details(status);
 """
 
 

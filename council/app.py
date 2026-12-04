@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import db as dbmod
+from . import payments as pay
 from .domain import (
     DomainError,
     case_clause_ids,
@@ -921,6 +922,107 @@ def create_app(db_path: str):
                         "roster_snapshot": json.loads(row["roster_json"]),
                     })
 
+            # ---------- 合同付款与对账 ----------
+            if method == "GET" and path == "/funding/coverage":
+                return self._send(200, coverage_payload(conn))
+
+            if method == "POST" and path == "/accounts":
+                with dbmod.transaction(conn):
+                    return self._send(201, register_account(conn, self._body()))
+
+            if method == "GET" and path == "/accounts":
+                totals = account_totals(conn)
+                return self._send(200, {"accounts": [account_dict(t) for t in totals.values()]})
+
+            if len(parts) == 2 and parts[0] == "accounts":
+                aid = parts[1]
+                if method == "GET":
+                    get_account_row(conn, aid)
+                    return self._send(200, account_dict(account_totals(conn)[aid]))
+
+            if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "quota":
+                aid = parts[1]
+                if method == "PUT":
+                    with dbmod.transaction(conn):
+                        return self._send(200, adjust_quota(conn, aid, self._body()))
+
+            if method == "POST" and path == "/contracts":
+                with dbmod.transaction(conn):
+                    return self._send(201, register_contract(conn, self._body()))
+
+            if method == "GET" and path == "/contracts":
+                rows = conn.execute(
+                    "SELECT * FROM contracts ORDER BY created_at, id"
+                ).fetchall()
+                return self._send(200, {"contracts": [contract_summary_dict(conn, c) for c in rows]})
+
+            if len(parts) == 2 and parts[0] == "contracts":
+                cid = parts[1]
+                if method == "GET":
+                    c = get_contract_row(conn, cid)
+                    return self._send(200, contract_dict(conn, c))
+
+            if len(parts) == 3 and parts[0] == "contracts":
+                cid, action = parts[1], parts[2]
+                if method == "POST" and action == "close":
+                    with dbmod.transaction(conn):
+                        payload, changed = close_contract(conn, cid)
+                        payload["close_action"] = "closed" if changed else "already_closed"
+                        return self._send(200, payload)
+
+                if method == "POST" and action == "requests":
+                    with dbmod.transaction(conn):
+                        payload, created = create_payment_request(conn, cid, self._body())
+                        return self._send(201 if created else 200, payload)
+
+                if method == "GET" and action == "instructions":
+                    get_contract_row(conn, cid)
+                    rows = conn.execute(
+                        "SELECT * FROM payment_instructions WHERE contract_id=? ORDER BY created_at, id",
+                        (cid,),
+                    ).fetchall()
+                    return self._send(200, {
+                        "contract_id": cid,
+                        "instructions": [instruction_dict(conn, ins) for ins in rows],
+                    })
+
+            if len(parts) == 4 and parts[0] == "contracts" and parts[2] == "instructions":
+                cid, request_no = parts[1], parts[3]
+                if method == "GET":
+                    get_contract_row(conn, cid)
+                    ins = conn.execute(
+                        "SELECT * FROM payment_instructions WHERE contract_id=? AND request_no=?",
+                        (cid, request_no),
+                    ).fetchone()
+                    if ins is None:
+                        raise DomainError(
+                            f"合同 {cid} 下没有请求编号 {request_no} 的指令", 404
+                        )
+                    return self._send(200, instruction_dict(conn, ins))
+
+            if len(parts) == 2 and parts[0] == "payment-details":
+                did = parts[1]
+                if method == "GET":
+                    d = conn.execute(
+                        """
+                        SELECT d.*, a.name AS account_name, c.payee AS payee
+                        FROM payment_details d
+                        JOIN fund_accounts a ON a.id=d.account_id
+                        JOIN contracts c ON c.id=d.contract_id
+                        WHERE d.id=?
+                        """,
+                        (did,),
+                    ).fetchone()
+                    if d is None:
+                        raise DomainError(f"付款明细编号 {did} 不存在", 404)
+                    return self._send(200, detail_dict(d))
+
+            if len(parts) == 3 and parts[0] == "payment-details" and parts[2] == "reports":
+                did = parts[1]
+                if method == "POST":
+                    with dbmod.transaction(conn):
+                        return self._send(200, report_detail(conn, did, self._body()))
+
             if method == "GET" and path == "/events":
                 rows = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
                 return self._send(200, {
@@ -973,5 +1075,692 @@ def create_app(db_path: str):
             "material_id": mat_id, "case_id": case_id, "resident_id": resident_id
         })
         return conn.execute("SELECT * FROM materials WHERE id=?", (mat_id,)).fetchone()
+
+    # ==================== 合同付款与对账 ====================
+    # 所有金额均为整数分；已付/待确认/失败全部由 payment_details 状态实时汇总。
+
+    def get_account_row(conn, account_id: str):
+        row = conn.execute(
+            "SELECT * FROM fund_accounts WHERE id=?", (account_id,)
+        ).fetchone()
+        if row is None:
+            raise DomainError(f"资金账户 {account_id} 不存在", 404)
+        return row
+
+    def account_totals(conn) -> dict[str, dict]:
+        """每个账户的总额度、已付（success）、待确认（pending）与余下额度。"""
+        rows = conn.execute(
+            """
+            SELECT a.id AS id, a.name AS name, a.quota AS quota, a.created_at AS created_at,
+                   COALESCE(SUM(CASE WHEN d.status='success' THEN d.amount END), 0) AS paid,
+                   COALESCE(SUM(CASE WHEN d.status='pending' THEN d.amount END), 0) AS pending
+            FROM fund_accounts a
+            LEFT JOIN payment_details d ON d.account_id = a.id
+            GROUP BY a.id
+            ORDER BY a.created_at, a.id
+            """
+        ).fetchall()
+        out: dict[str, dict] = {}
+        for r in rows:
+            paid, pending = int(r["paid"]), int(r["pending"])
+            out[r["id"]] = {
+                "account_id": r["id"],
+                "name": r["name"],
+                "quota": int(r["quota"]),
+                "paid": paid,
+                "pending_confirmation": pending,
+                "available": int(r["quota"]) - paid - pending,
+                "created_at": r["created_at"],
+            }
+        return out
+
+    def account_dict(t: dict) -> dict:
+        return {
+            "account_id": t["account_id"],
+            "name": t["name"],
+            "amount_unit": "cent",
+            "quota": t["quota"],
+            "paid": t["paid"],
+            "pending_confirmation": t["pending_confirmation"],
+            "available": t["available"],
+            "created_at": t["created_at"],
+        }
+
+    def contract_financials(conn, contract_id: str) -> dict[str, int]:
+        row = conn.execute(
+            """
+            SELECT
+              COALESCE(SUM(CASE WHEN status='success' THEN amount END),0) AS paid,
+              COALESCE(SUM(CASE WHEN status='pending' THEN amount END),0) AS pending,
+              COALESCE(SUM(CASE WHEN status='failed' THEN amount END),0) AS failed
+            FROM payment_details WHERE contract_id=?
+            """,
+            (contract_id,),
+        ).fetchone()
+        return {
+            "paid": int(row["paid"]),
+            "pending": int(row["pending"]),
+            "failed": int(row["failed"]),
+        }
+
+    def get_contract_row(conn, contract_id: str):
+        row = conn.execute(
+            "SELECT * FROM contracts WHERE id=?", (contract_id,)
+        ).fetchone()
+        if row is None:
+            raise DomainError(f"执行合同 {contract_id} 不存在", 404)
+        return row
+
+    def allowed_account_ids(conn, contract_id: str) -> list[str]:
+        return [
+            r["account_id"]
+            for r in conn.execute(
+                "SELECT account_id FROM contract_accounts WHERE contract_id=? ORDER BY account_id",
+                (contract_id,),
+            ).fetchall()
+        ]
+
+    def open_demands(conn, *, skip_contract_id: str | None = None) -> list[dict]:
+        """所有未结项合同的未请款金额 U=C-已付-待确认（失败明细已恢复）。"""
+        demands = []
+        rows = conn.execute(
+            "SELECT * FROM contracts WHERE status='open' ORDER BY created_at, id"
+        ).fetchall()
+        for c in rows:
+            if skip_contract_id and c["id"] == skip_contract_id:
+                continue
+            fin = contract_financials(conn, c["id"])
+            u = int(c["commitment"]) - fin["paid"] - fin["pending"]
+            demands.append(
+                {
+                    "contract_id": c["id"],
+                    "amount": max(0, u),
+                    "allowed": allowed_account_ids(conn, c["id"]),
+                }
+            )
+        return demands
+
+    def coverage_payload(conn) -> dict:
+        totals = account_totals(conn)
+        headroom = {aid: t["available"] for aid, t in totals.items()}
+        demands = open_demands(conn)
+        solved = pay.coverage_solve(headroom, demands)
+        return {
+            "feasible": solved["feasible"],
+            "amount_unit": "cent",
+            "total_headroom": sum(headroom.values()),
+            "total_unrequested": solved["need"],
+            "shortfall": solved["shortfall"],
+            "accounts": [account_dict(t) for t in totals.values()],
+            "contracts": [
+                {
+                    "contract_id": d["contract_id"],
+                    "remaining_requestable": d["amount"],
+                    "allowed_account_ids": d["allowed"],
+                }
+                for d in demands
+            ],
+            "planned_allocations": [
+                {"contract_id": cid, "account_id": aid, "amount": amt}
+                for (cid, aid), amt in sorted(solved["assignment"].items())
+            ],
+        }
+
+    def assert_coverage(
+        conn,
+        *,
+        headroom: dict[str, int] | None = None,
+        demands: list[dict] | None = None,
+        context: str = "当前",
+    ) -> None:
+        if headroom is None:
+            headroom = {
+                aid: t["available"] for aid, t in account_totals(conn).items()
+            }
+        if demands is None:
+            demands = open_demands(conn)
+        solved = pay.coverage_solve(headroom, demands)
+        if not solved["feasible"]:
+            raise DomainError(
+                f"资金覆盖不足（{context}）：未结项合同未请款金额合计 "
+                f"{solved['need']} 分，在可用账户间调配后最多覆盖 {solved['flow']} 分，"
+                f"缺口 {solved['shortfall']} 分；请先登记/上调账户额度或调整合同",
+                409,
+            )
+
+    def register_account(conn, body: dict) -> dict:
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise DomainError("账户 name 必填", 400)
+        quota = pay.strict_cents(body.get("quota"), "quota（总额度）")
+        account_id = body.get("account_id")
+        if account_id is None or account_id == "":
+            account_id = new_id("acct")
+        else:
+            account_id = pay.validate_account_id(account_id)
+            exists = conn.execute(
+                "SELECT 1 FROM fund_accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            if exists is not None:
+                raise DomainError(f"资金账户 {account_id} 已存在", 409)
+        conn.execute(
+            "INSERT INTO fund_accounts(id, name, quota, created_at) VALUES (?,?,?,?)",
+            (account_id, name.strip(), quota, now_iso()),
+        )
+        record_event(
+            conn,
+            "fund_account_registered",
+            {"account_id": account_id, "name": name.strip(), "quota": quota},
+        )
+        return account_dict(account_totals(conn)[account_id])
+
+    def adjust_quota(conn, account_id: str, body: dict) -> dict:
+        acct = get_account_row(conn, account_id)
+        new_quota = pay.strict_cents(body.get("quota"), "quota（新总额度）")
+        totals = account_totals(conn)
+        cur = totals[account_id]
+        used = cur["paid"] + cur["pending_confirmation"]
+        if new_quota < used:
+            raise DomainError(
+                f"新额度 {new_quota} 分低于该账户已付+待确认 {used} 分，"
+                "会造成透支，拒绝下调",
+                409,
+            )
+        # 假设改额后的剩余额度，重新做全局覆盖判定
+        headroom = {aid: t["available"] for aid, t in totals.items()}
+        headroom[account_id] = new_quota - used
+        assert_coverage(
+            conn,
+            headroom=headroom,
+            demands=open_demands(conn),
+            context="调整额度后",
+        )
+        old_quota = int(acct["quota"])
+        conn.execute(
+            "UPDATE fund_accounts SET quota=? WHERE id=?", (new_quota, account_id)
+        )
+        record_event(
+            conn,
+            "account_quota_adjusted",
+            {
+                "account_id": account_id,
+                "old_quota": old_quota,
+                "new_quota": new_quota,
+                "paid": cur["paid"],
+                "pending": cur["pending_confirmation"],
+            },
+        )
+        return account_dict(account_totals(conn)[account_id])
+
+    def register_contract(conn, body: dict) -> dict:
+        case_id = body.get("case_id")
+        clause_id = body.get("clause_id")
+        payee = body.get("payee")
+        if not case_id or not clause_id:
+            raise DomainError("case_id 与 clause_id 必填", 400)
+        if not isinstance(payee, str) or not payee.strip():
+            raise DomainError("payee（收款方）必填", 400)
+        payee = payee.strip()
+        if len(payee) > 120:
+            raise DomainError("payee 过长（≤120 字符）", 400)
+        commitment = pay.strict_cents(body.get("commitment"), "commitment（承诺金额）", positive=True)
+        raw_accounts = body.get("account_ids")
+        if not isinstance(raw_accounts, list) or not raw_accounts:
+            raise DomainError("account_ids 必须是非空数组（合同可用账户）", 400)
+        account_ids: list[str] = []
+        for aid in raw_accounts:
+            if not isinstance(aid, str) or not aid:
+                raise DomainError("account_ids 每项必须是账户 ID 字符串", 400)
+            aid = pay.validate_account_id(aid)
+            if aid in account_ids:
+                raise DomainError(f"可用账户重复: {aid}", 400)
+            account_ids.append(aid)
+
+        case = get_case(conn, case_id)
+        if case["status"] != "opened":
+            raise DomainError(
+                f"子案 {case_id} 状态为 {case['status']}，只有已开票公布的子案条款可登记执行合同",
+                409,
+            )
+        opening = conn.execute(
+            "SELECT passed FROM openings WHERE case_id=?", (case_id,)
+        ).fetchone()
+        if opening is None:
+            raise DomainError(f"子案 {case_id} 尚未开票公布", 409)
+        if not opening["passed"]:
+            raise DomainError(
+                f"子案 {case_id} 开票结果为未通过（passed=false），不能为其条款登记执行合同",
+                409,
+            )
+        in_case = conn.execute(
+            "SELECT 1 FROM case_clauses WHERE case_id=? AND clause_id=?",
+            (case_id, clause_id),
+        ).fetchone()
+        if in_case is None:
+            raise DomainError(
+                f"条款 {clause_id} 不属于已公布子案 {case_id}", 422
+            )
+
+        # 主体资格通过后再核对账户存在性
+        for aid in account_ids:
+            get_account_row(conn, aid)  # 不存在 -> 404
+
+        contract_id = new_id("ct")
+        # 新合同以全额未请款需求加入全局覆盖判定
+        totals = account_totals(conn)
+        headroom = {aid: t["available"] for aid, t in totals.items()}
+        demands = open_demands(conn)
+        demands.append(
+            {
+                "contract_id": contract_id,
+                "amount": commitment,
+                "allowed": account_ids,
+            }
+        )
+        assert_coverage(
+            conn,
+            headroom=headroom,
+            demands=demands,
+            context="接受新合同后",
+        )
+
+        conn.execute(
+            """
+            INSERT INTO contracts(id, case_id, clause_id, payee, commitment,
+                                  status, released_unrequested, created_at)
+            VALUES (?,?,?,?,?, 'open', 0, ?)
+            """,
+            (contract_id, case_id, clause_id, payee, commitment, now_iso()),
+        )
+        conn.executemany(
+            "INSERT INTO contract_accounts(contract_id, account_id) VALUES (?,?)",
+            [(contract_id, aid) for aid in account_ids],
+        )
+        record_event(
+            conn,
+            "contract_registered",
+            {
+                "contract_id": contract_id,
+                "case_id": case_id,
+                "clause_id": clause_id,
+                "payee": payee,
+                "commitment": commitment,
+                "account_ids": account_ids,
+            },
+        )
+        return contract_dict(conn, get_contract_row(conn, contract_id))
+
+    def _parse_allocations(
+        conn, body: dict, allowed: set[str], amount: int
+    ) -> list[tuple[str, int]]:
+        raw = body.get("allocations", body.get("details"))
+        if raw is None:
+            return []  # 调用方未指定 -> 服务端自动分摊
+        if not isinstance(raw, list) or not raw:
+            raise DomainError("allocations 必须是非空数组，或省略以由服务端分摊", 400)
+        allocation: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        total = 0
+        for item in raw:
+            if not isinstance(item, dict):
+                raise DomainError("allocations 每项必须是 {account_id, amount} 对象", 400)
+            aid = item.get("account_id")
+            if not isinstance(aid, str) or not aid:
+                raise DomainError("分摊明细缺少 account_id", 400)
+            aid = pay.validate_account_id(aid)
+            if aid not in allowed:
+                raise DomainError(
+                    f"账户 {aid} 不在该合同登记的可用账户 {sorted(allowed)} 内", 422
+                )
+            if aid in seen:
+                raise DomainError(f"同一指令中账户 {aid} 出现多条明细，请合并", 400)
+            seen.add(aid)
+            amt = pay.strict_cents(item.get("amount"), f"分摊金额({aid})", positive=True)
+            allocation.append((aid, amt))
+            total += amt
+        if total != amount:
+            raise DomainError(
+                f"分摊金额合计 {total} 分与请款金额 {amount} 分不一致", 400
+            )
+        return allocation
+
+    def create_payment_request(conn, contract_id: str, body: dict):
+        """发起请款。返回 (指令字典, 是否新建)；同号同额幂等取回原指令。"""
+        contract = get_contract_row(conn, contract_id)
+        request_no = pay.validate_request_no(body.get("request_no"))
+        amount = pay.strict_cents(body.get("amount"), "amount（请款金额）", positive=True)
+
+        existing = conn.execute(
+            "SELECT * FROM payment_instructions WHERE contract_id=? AND request_no=?",
+            (contract_id, request_no),
+        ).fetchone()
+        if existing is not None:
+            if int(existing["amount"]) != amount:
+                raise DomainError(
+                    f"请求编号 {request_no} 已以 {existing['amount']} 分发起；"
+                    "合同内同号只能重送同额请款，同号不同金额拒绝",
+                    409,
+                )
+            # 幂等重送：无论合同是否已结项，都取回原指令（明细状态为最新）
+            return instruction_dict(conn, existing), False
+
+        if contract["status"] == "closed":
+            raise DomainError(
+                "合同已结项，停止新请款；使用原 request_no 重送可取回原指令", 409
+            )
+
+        fin = contract_financials(conn, contract_id)
+        remaining = int(contract["commitment"]) - fin["paid"] - fin["pending"]
+        if amount > remaining:
+            raise DomainError(
+                f"请款金额 {amount} 分超过合同剩余可请款金额 {remaining} 分"
+                f"（承诺 {contract['commitment']} - 已付 {fin['paid']} - 待确认 {fin['pending']}）",
+                422,
+            )
+
+        allowed = set(allowed_account_ids(conn, contract_id))
+        allocation = _parse_allocations(conn, body, allowed, amount)
+        client_specified = bool(allocation)
+
+        totals = account_totals(conn)
+        if not allocation:
+            # 服务端按当前可行覆盖方案自动挑选分摊
+            headroom0 = {aid: t["available"] for aid, t in totals.items()}
+            demands0 = open_demands(conn)
+            allocation = pay.auto_allocation(headroom0, demands0, contract_id, amount)
+
+        # 逐账户透支校验（分摊固定后立即计入待确认）
+        for aid, amt in allocation:
+            if aid not in totals:
+                raise DomainError(f"资金账户 {aid} 不存在", 404)
+            if amt > totals[aid]["available"]:
+                raise DomainError(
+                    f"账户 {aid} 余下额度 {totals[aid]['available']} 分，"
+                    f"无法承担明细 {amt} 分（扣除已付/待确认后不得透支）",
+                    409,
+                )
+
+        # 发出后：新明细固定占用对应账户 H，本合同未请款额下降 amount；
+        # 必须保证所有未结项合同的剩余承诺仍可同时覆盖。
+        headroom_new = {aid: t["available"] for aid, t in totals.items()}
+        for aid, amt in allocation:
+            headroom_new[aid] -= amt
+        demands_new = open_demands(conn, skip_contract_id=contract_id)
+        demands_new.append(
+            {
+                "contract_id": contract_id,
+                "amount": remaining - amount,
+                "allowed": sorted(allowed),
+            }
+        )
+        assert_coverage(
+            conn,
+            headroom=headroom_new,
+            demands=demands_new,
+            context="发出该请款分摊后",
+        )
+
+        instruction_id = new_id("ins")
+        conn.execute(
+            """
+            INSERT INTO payment_instructions(id, contract_id, request_no, amount, created_at)
+            VALUES (?,?,?,?,?)
+            """,
+            (instruction_id, contract_id, request_no, amount, now_iso()),
+        )
+        for line_no, (aid, amt) in enumerate(allocation, start=1):
+            detail_id = new_id("payd")
+            conn.execute(
+                """
+                INSERT INTO payment_details(id, instruction_id, contract_id, line_no,
+                                            account_id, amount, status, created_at)
+                VALUES (?,?,?,?,?,?, 'pending', ?)
+                """,
+                (
+                    detail_id, instruction_id, contract_id, line_no,
+                    aid, amt, now_iso(),
+                ),
+            )
+        record_event(
+            conn,
+            "payment_request_created",
+            {
+                "instruction_id": instruction_id,
+                "contract_id": contract_id,
+                "request_no": request_no,
+                "amount": amount,
+                "allocations": [
+                    {"account_id": aid, "amount": amt} for aid, amt in allocation
+                ],
+                "auto_allocated": not client_specified,
+            },
+        )
+        ins_row = conn.execute(
+            "SELECT * FROM payment_instructions WHERE id=?", (instruction_id,)
+        ).fetchone()
+        return instruction_dict(conn, ins_row), True
+
+    def report_detail(conn, detail_id: str, body: dict) -> dict:
+        result = body.get("result", body.get("status"))
+        if result not in pay.REPORT_RESULTS:
+            raise DomainError("result 必须是 success 或 failed", 400)
+        detail = conn.execute(
+            "SELECT * FROM payment_details WHERE id=?", (detail_id,)
+        ).fetchone()
+        if detail is None:
+            raise DomainError(f"付款明细编号 {detail_id} 不存在", 404)
+
+        replayed = False
+        note = ""
+        if detail["status"] != "pending":
+            if detail["status"] == result:
+                # 相同结果重送：终态只确认一次，不再记账
+                replayed = True
+            else:
+                raise DomainError(
+                    f"明细 {detail_id} 终态已是 {detail['status']}，"
+                    f"冲突回报 {result} 拒绝（同一明细终态只能确认一次）",
+                    409,
+                )
+        else:
+            conn.execute(
+                "UPDATE payment_details SET status=?, reported_at=? WHERE id=?",
+                (result, now_iso(), detail_id),
+            )
+            contract = get_contract_row(conn, detail["contract_id"])
+            if result == "failed":
+                if contract["status"] == "open":
+                    restore_to = "contract_requestable"
+                    note = "失败明细金额已恢复为合同可请款金额，可凭新请求编号再次请款"
+                else:
+                    restore_to = "account_available"
+                    note = "合同已结项，失败明细金额直接释放回资金账户可用额度"
+            else:
+                restore_to = None
+                note = "成功明细计入账户已付；已付款不随结项退回"
+            record_event(
+                conn,
+                "payment_detail_reported",
+                {
+                    "detail_id": detail_id,
+                    "instruction_id": detail["instruction_id"],
+                    "contract_id": detail["contract_id"],
+                    "account_id": detail["account_id"],
+                    "amount": int(detail["amount"]),
+                    "result": result,
+                    "contract_status": contract["status"],
+                    "restored_to": restore_to,
+                },
+            )
+        updated = conn.execute(
+            """
+            SELECT d.*, a.name AS account_name, c.payee AS payee, c.status AS contract_status
+            FROM payment_details d
+            JOIN fund_accounts a ON a.id = d.account_id
+            JOIN contracts c ON c.id = d.contract_id
+            WHERE d.id=?
+            """,
+            (detail_id,),
+        ).fetchone()
+        totals = account_totals(conn)[updated["account_id"]]
+        fin = contract_financials(conn, updated["contract_id"])
+        contract = get_contract_row(conn, updated["contract_id"])
+        remaining = (
+            int(contract["commitment"]) - fin["paid"] - fin["pending"]
+            if contract["status"] == "open"
+            else 0
+        )
+        return {
+            "detail_id": updated["id"],
+            "detail_no": updated["id"],
+            "instruction_id": updated["instruction_id"],
+            "contract_id": updated["contract_id"],
+            "payee": updated["payee"],
+            "account_id": updated["account_id"],
+            "account_name": updated["account_name"],
+            "amount": int(updated["amount"]),
+            "status": updated["status"],
+            "reported_at": updated["reported_at"],
+            "idempotent_replay": replayed,
+            "account_totals": account_dict(totals),
+            "contract_amounts": {
+                "commitment": int(contract["commitment"]),
+                "paid": fin["paid"],
+                "pending_confirmation": fin["pending"],
+                "failed": fin["failed"],
+                "remaining_requestable": remaining,
+                "contract_status": contract["status"],
+            },
+            "note": note if not replayed else "相同终态重复回报，未重复记账",
+        }
+
+    def close_contract(conn, contract_id: str) -> tuple[dict, bool]:
+        contract = get_contract_row(conn, contract_id)
+        if contract["status"] == "closed":
+            return contract_dict(conn, contract), False
+        fin = contract_financials(conn, contract_id)
+        # 结项释放的是"未请款承诺"：承诺 - 已付 - 待确认（失败明细已恢复）
+        released = int(contract["commitment"]) - fin["paid"] - fin["pending"]
+        if released < 0:  # 不变量被破坏才会发生；事务回滚
+            raise DomainError("合同资金台账异常：在途/已付超过承诺金额", 500)
+        conn.execute(
+            "UPDATE contracts SET status='closed', closed_at=?, released_unrequested=? "
+            "WHERE id=?",
+            (now_iso(), released, contract_id),
+        )
+        record_event(
+            conn,
+            "contract_closed",
+            {
+                "contract_id": contract_id,
+                "released_unrequested": released,
+                "paid": fin["paid"],
+                "pending": fin["pending"],
+                "failed": fin["failed"],
+            },
+        )
+        updated = get_contract_row(conn, contract_id)
+        return contract_dict(conn, updated), True
+
+    # ---------- 付款序列化 ----------
+
+    def detail_dict(row) -> dict:
+        keys = row.keys()
+        return {
+            "detail_id": row["id"],
+            "detail_no": row["id"],
+            "line_no": row["line_no"],
+            "account_id": row["account_id"],
+            "account_name": row["account_name"] if "account_name" in keys else None,
+            "payee": row["payee"] if "payee" in keys else None,
+            "amount": int(row["amount"]),
+            "amount_unit": "cent",
+            "status": row["status"],
+            "reported_at": row["reported_at"],
+        }
+
+    def instruction_dict(conn, ins_row) -> dict:
+        contract = get_contract_row(conn, ins_row["contract_id"])
+        details = conn.execute(
+            """
+            SELECT d.*, a.name AS account_name, c.payee AS payee
+            FROM payment_details d
+            JOIN fund_accounts a ON a.id=d.account_id
+            JOIN contracts c ON c.id=d.contract_id
+            WHERE d.instruction_id=? ORDER BY d.line_no
+            """,
+            (ins_row["id"],),
+        ).fetchall()
+        dlist = [detail_dict(d) for d in details]
+        sums = {"pending": 0, "success": 0, "failed": 0}
+        for d in details:
+            sums[d["status"]] += int(d["amount"])
+        if all(d["status"] == "pending" for d in details):
+            overall = "issued"
+        elif all(d["status"] != "pending" for d in details):
+            overall = "completed_success" if all(d["status"] == "success" for d in details) \
+                else "completed_with_failures"
+        else:
+            overall = "partially_reported"
+        return {
+            "instruction_id": ins_row["id"],
+            "instruction_no": ins_row["id"],
+            "contract_id": ins_row["contract_id"],
+            "request_no": ins_row["request_no"],
+            "payee": contract["payee"],
+            "amount": int(ins_row["amount"]),
+            "amount_unit": "cent",
+            "status": overall,
+            "created_at": ins_row["created_at"],
+            "details": dlist,
+            "totals": {
+                "pending_confirmation": sums["pending"],
+                "paid": sums["success"],
+                "failed": sums["failed"],
+            },
+        }
+
+    def contract_summary_dict(conn, c) -> dict:
+        fin = contract_financials(conn, c["id"])
+        remaining = (
+            int(c["commitment"]) - fin["paid"] - fin["pending"]
+            if c["status"] == "open"
+            else 0
+        )
+        return {
+            "contract_id": c["id"],
+            "case_id": c["case_id"],
+            "clause_id": c["clause_id"],
+            "payee": c["payee"],
+            "amount_unit": "cent",
+            "commitment": int(c["commitment"]),
+            "status": c["status"],
+            "created_at": c["created_at"],
+            "closed_at": c["closed_at"],
+            "allowed_account_ids": allowed_account_ids(conn, c["id"]),
+            "amounts": {
+                "commitment": int(c["commitment"]),
+                "paid": fin["paid"],
+                "pending_confirmation": fin["pending"],
+                "failed": fin["failed"],
+                "remaining_requestable": remaining,
+                "released_unrequested": int(c["released_unrequested"]),
+            },
+        }
+
+    def contract_dict(conn, c) -> dict:
+        base = contract_summary_dict(conn, c)
+        totals = account_totals(conn)
+        base["allowed_accounts"] = [
+            account_dict(totals[aid])
+            for aid in allowed_account_ids(conn, c["id"])
+            if aid in totals
+        ]
+        instructions = conn.execute(
+            "SELECT * FROM payment_instructions WHERE contract_id=? ORDER BY created_at, id",
+            (c["id"],),
+        ).fetchall()
+        base["instructions"] = [instruction_dict(conn, ins) for ins in instructions]
+        return base
 
     return ThreadingHTTPServer, Handler, conn

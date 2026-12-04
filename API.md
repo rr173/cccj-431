@@ -2,7 +2,9 @@
 
 基础地址默认 `http://127.0.0.1:8000`，全部请求体与响应体均为 JSON（UTF-8）。
 时间字段为 ISO-8601（UTC）。ID 由服务端生成，形如 `prop_xxx`、`clause_xxx`、
-`case_xxx`、`mat_xxx`。
+`case_xxx`、`mat_xxx`、`acct_xxx`、`ct_xxx`、`ins_xxx`、`payd_xxx`；
+资金账户也允许在 `POST /accounts` 时自带稳定 `account_id`（如 `ACC_A`）。
+**付款金额一律为整数分**（`120000` 表示 ¥1,200.00），不接受小数或浮点。
 
 ## 通用错误
 
@@ -199,6 +201,241 @@
 
 ### GET /cases/{case_id}/result
 已开票子案的永久核对接口，服务重启后仍返回相同快照；未开票返回 404。
+
+---
+
+## 合同付款与对账
+
+议案通过（子案开票且 `passed=true`）后，办事员登记共用资金账户与执行合同，
+再向财务发出付款指令并回收回执。整套能力零外部依赖，数据落在同一个 SQLite
+文件，重启后可继续对账。可一键复跑的完整例子：
+
+```bash
+python3 -I scripts/payment_demo.py        # 带中文讲解、自动启停服务、含重启对账
+python3 -I scripts/payment_e2e_test.py    # 97 项断言的验收测试（含并发/重启）
+```
+
+### 资金模型与不变量
+
+- 账户 `a` 有总额度 `Q_a`；付款明细状态为 `pending`（已发待确认）/
+  `success`（已付）/ `failed`（失败释放）。账户汇总实时按明细状态计算：
+  `已付 = Σ success.amount`，`待确认 = Σ pending.amount`，
+  `余下额度 H_a = Q_a - 已付 - 待确认`。
+- **不透支**：任何时刻 `已付 + 待确认 ≤ Q_a`（发指令分摊、降额度时强制）。
+- **全局覆盖**：所有 `open`（未结项）合同的未请款金额
+  `U_c = 承诺额 - 已付 - 待确认`（失败明细自动恢复），必须能在各合同
+  登记的 `account_ids` 集合内、用各账户的 `H_a` 同时覆盖。服务端用整数
+  最大流判定该二分调配可行性；未请款承诺不落固定账户，每次判定重新求解，
+  因此不会因为早先指令的分摊而拒绝"本可覆盖"的新合同/新额度。
+- 登记新合同、下调额度、发出请款（含调用方指定分摊）都在**单个事务**内
+  完成"校验 + 落库"：不满足不变量则整项拒绝（409），不留半成品。
+- 指令发出后**分摊固定**；若调用方不提供 `allocations`，服务端按当前可行
+  覆盖方案自动分摊。发出后剩余承诺仍须全部有资金覆盖，否则整笔请款拒绝。
+
+### POST /accounts —— 登记共用资金账户
+```json
+// 请求（account_id 可省略，省略则服务端生成 acct_xxx）
+{"account_id": "ACC_A", "name": "街道财政专户", "quota": 1500000}
+// 201
+{"account_id": "ACC_A", "name": "街道财政专户", "amount_unit": "cent",
+ "quota": 1500000, "paid": 0, "pending_confirmation": 0,
+ "available": 1500000, "created_at": "2026-12-04T16:00:00+00:00"}
+```
+`quota` 为非负整数分；重复 `account_id` 返回 409；小数/负数/非整数 400。
+
+### GET /accounts
+列出全部账户的总额、已付、待确认与余下额度。`GET /accounts/{account_id}` 查单个。
+
+### PUT /accounts/{account_id}/quota —— 调整总额度
+```json
+{"quota": 700000}
+// 200 返回更新后的账户汇总
+```
+- 新额度低于 `已付 + 待确认`（会透支）→ 409；
+- 调整后全局覆盖不可行（例如降额导致某只能用该账户的合同无法覆盖）→ 409，
+  额度不变；上调总是可行。
+
+### GET /funding/coverage —— 覆盖诊断与调配方案
+返回 `feasible`、各账户 `quota/paid/pending_confirmation/available`、
+每份未结项合同的 `remaining_requestable` 与 `allowed_account_ids`，以及一组
+可行的 `planned_allocations`（`{contract_id, account_id, amount}`），
+直观展示未请款承诺如何在允许账户间调配。
+
+### POST /contracts —— 登记执行合同
+只能为**已开票公布且 `passed=true`** 的子案中的条款登记；条款必须属于该子案。
+```json
+{
+  "case_id": "case_...",
+  "clause_id": "clause_...",
+  "payee": "华厨厨房设备有限公司",
+  "commitment": 900000,
+  "account_ids": ["ACC_A", "ACC_B"]
+}
+// 201 合同详情（含 amounts 与空 instructions）
+```
+- `commitment` 为正整数分；`account_ids` 非空、不重复，账户须已登记（404）；
+- 子案未开票/已被取代 → 409；开票未通过 → 409；条款不属于该子案 → 422；
+- 加上本合同全额后全局覆盖不可行 → 409（整项拒绝）。
+- 同一条款可登记多份合同；合同不锁定具体账户分摊，只登记可用集合。
+
+### GET /contracts —— 合同摘要列表
+### GET /contracts/{contract_id} —— 合同完整对账视图
+```json
+{
+  "contract_id": "ct_...", "case_id": "case_...", "clause_id": "clause_...",
+  "payee": "华厨厨房设备有限公司", "status": "open",
+  "allowed_accounts": [ {"account_id": "ACC_A", "quota": 1500000, "...": "..."} ],
+  "amounts": {
+    "commitment": 900000, "paid": 300000, "pending_confirmation": 0,
+    "failed": 100000, "remaining_requestable": 600000,
+    "released_unrequested": 0
+  },
+  "instructions": [ /* 指令对象，见下 */ ]
+}
+```
+`remaining_requestable`：open 合同为 `承诺 - 已付 - 待确认`（失败已恢复）；
+closed 合同恒为 `0`，结项释放额在 `released_unrequested`。
+
+### POST /contracts/{contract_id}/requests —— 发起请款（生成财务指令）
+```json
+// 请求：request_no 是合同内的调用方幂等编号（字母数字 _ . -，≤64）
+{
+  "request_no": "REQ-CT1-001",
+  "amount": 400000,
+  "allocations": [
+    {"account_id": "ACC_A", "amount": 300000},
+    {"account_id": "ACC_B", "amount": 100000}
+  ]
+}
+```
+- `amount` 必须为正整数且 ≤ 合同 `remaining_requestable`（超出 → 422）；
+- `allocations` 可省略（服务端自动分摊）；提供时每项为正整数、账户必须在
+  合同 `account_ids` 内（否则 422）、同指令账户不重复、合计必须等于 `amount`
+  （否则 400）；
+- 每个明细金额不得超过该账户当前 `available`（透支 → 409）；
+- 分摊落账后，所有未结项合同的剩余承诺仍须可覆盖，否则 409 整笔拒绝；
+- 新建返回 **201**；同 `request_no` 同额重送返回 **200** 与**原指令**
+  （原明细编号与分摊不变，明细状态为最新）；同号不同金额 → **409**；
+- 合同已结项后，新编号请款 → 409；但原编号重送仍取回原指令。
+
+指令对象（一份可直接交给财务的付款指令）：
+```json
+{
+  "instruction_id": "ins_...", "instruction_no": "ins_...",
+  "contract_id": "ct_...", "request_no": "REQ-CT1-001",
+  "payee": "华厨厨房设备有限公司",
+  "amount": 400000, "amount_unit": "cent",
+  "status": "issued",
+  "created_at": "...",
+  "details": [
+    {"detail_id": "payd_...", "detail_no": "payd_...", "line_no": 1,
+     "account_id": "ACC_A", "account_name": "街道财政专户",
+     "amount": 300000, "amount_unit": "cent",
+     "status": "pending", "reported_at": null},
+    {"detail_id": "payd_...", "detail_no": "payd_...", "line_no": 2,
+     "account_id": "ACC_B", "account_name": "社区共建账户",
+     "amount": 100000, "status": "pending", "reported_at": null}
+  ],
+  "totals": {"pending_confirmation": 400000, "paid": 0, "failed": 0}
+}
+```
+`details[].detail_id`（等同 `detail_no`）就是交给财务的**付款明细编号**。
+指令 `status` 派生为 `issued` / `partially_reported` /
+`completed_success` / `completed_with_failures`。
+
+### GET /contracts/{contract_id}/instructions
+列出合同全部指令；`GET /contracts/{contract_id}/instructions/{request_no}`
+按请求编号取回单份指令（不存在 404）。
+
+### POST /payment-details/{detail_id}/reports —— 财务回执
+财务对每条明细逐条回报，可乱序、可重复：
+```json
+{"result": "success"}      // 或 {"result": "failed"}；也兼容 {"status": "..."}
+// 200
+{
+  "detail_id": "payd_...", "status": "success", "idempotent_replay": false,
+  "account_totals": {"account_id": "ACC_A", "quota": 1500000,
+                     "paid": 600000, "pending_confirmation": 0, "available": 900000},
+  "contract_amounts": {"commitment": 900000, "paid": 300000,
+                       "pending_confirmation": 0, "failed": 100000,
+                       "remaining_requestable": 600000, "contract_status": "open"},
+  "note": "成功明细计入账户已付；已付款不随结项退回"
+}
+```
+- 同一明细终态只能确认一次：首次回报原子更新并记账；
+- 相同结果重复到达 → 200 且 `idempotent_replay=true`，**不再记账**；
+- 冲突结果（如已 `success` 再报 `failed`）→ **409**，台账不变；
+- `failed`：若合同仍 `open`，金额恢复为合同可请款额（可用新请求编号再请）；
+  若合同已 `closed`，金额直接释放回该账户 `available`；
+- 成功明细计入已付，结项也不会退回；`pending` 款在结果明确前不释放。
+- `GET /payment-details/{detail_id}` 查单条明细及其账户/收款方上下文。
+
+### POST /contracts/{contract_id}/close —— 结项
+```json
+// 请求体可空；200 返回合同完整视图，额外带 "close_action": "closed" | "already_closed"
+```
+- 合同置 `closed`，停止新请款（原编号重送/查询不受影响）；
+- 释放**未请款承诺** `released_unrequested = 承诺 - 已付 - 待确认`，
+  此后不再纳入全局覆盖需求；
+- 已发出明细保持不变：已付款不退回，待确认款继续占用额度，财务仍可补报；
+- 重复结项幂等，释放额只记一次。
+
+所有付款写操作都写入 `events` 审计流（`fund_account_registered`、
+`account_quota_adjusted`、`contract_registered`、`payment_request_created`、
+`payment_detail_reported`、`contract_closed`），可经 `GET /events` 排查。
+
+### 可复跑的 curl 对账例子
+
+先按上文议事流程拿到一个已通过子案与条款（或直接运行
+`python3 -I scripts/payment_demo.py` 自动完成）。下面假定服务在
+`http://127.0.0.1:8000`，并用 shell 变量保存服务端生成的 ID：
+
+```bash
+BASE=http://127.0.0.1:8000
+# 1) 登记两个共用账户（自带稳定编号）
+curl -s -X POST $BASE/accounts -H 'Content-Type: application/json' \
+  -d '{"account_id":"ACC_A","name":"街道财政专户","quota":1500000}'
+curl -s -X POST $BASE/accounts -H 'Content-Type: application/json' \
+  -d '{"account_id":"ACC_B","name":"社区共建账户","quota":800000}'
+
+# 2) 用已通过子案的条款登记合同（CASE_ID/CLAUSE_C1 来自开票流程）
+curl -s -X POST $BASE/contracts -H 'Content-Type: application/json' \
+  -d "{\"case_id\":\"$CASE_ID\",\"clause_id\":\"$CLAUSE_C1\",\"payee\":\"华厨厨房设备有限公司\",
+       \"commitment\":900000,\"account_ids\":[\"ACC_A\",\"ACC_B\"]}"
+# -> 记录 contract_id 为 CT1
+CT1=ct_xxxx
+
+# 3) 请款 400000 分，分摊 A 300000 + B 100000，指令中的 payd_xxx 即明细编号
+curl -s -X POST $BASE/contracts/$CT1/requests -H 'Content-Type: application/json' \
+  -d '{"request_no":"REQ-CT1-001","amount":400000,
+       "allocations":[{"account_id":"ACC_A","amount":300000},
+                      {"account_id":"ACC_B","amount":100000}]}'
+# 同号同额重送 -> 200 原指令；同号异额 -> 409
+curl -s -i -X POST $BASE/contracts/$CT1/requests -H 'Content-Type: application/json' \
+  -d '{"request_no":"REQ-CT1-001","amount":400000}'
+
+# 4) 财务按明细编号回报（乱序/重复均可）
+D1A=payd_aaaa; D1B=payd_bbbb
+curl -s -X POST $BASE/payment-details/$D1A/reports -H 'Content-Type: application/json' \
+  -d '{"result":"success"}'
+curl -s -X POST $BASE/payment-details/$D1B/reports -H 'Content-Type: application/json' \
+  -d '{"result":"failed"}'   # 未结项合同：恢复 CT1 可请款额
+curl -s -X POST $BASE/payment-details/$D1A/reports -H 'Content-Type: application/json' \
+  -d '{"result":"success"}'   # 重复成功：idempotent_replay=true，不记账
+curl -s -X POST $BASE/payment-details/$D1A/reports -H 'Content-Type: application/json' \
+  -d '{"result":"failed"}'    # 冲突：409
+
+# 5) 结项与对账查询
+curl -s -X POST $BASE/contracts/$CT1/close
+curl -s $BASE/contracts/$CT1          # 剩余可请款、指令与明细状态
+curl -s $BASE/accounts                # 各账户总额/已付/待确认/余下
+curl -s $BASE/funding/coverage        # 全局覆盖可行性与调配方案
+```
+
+预期终态（与 `payment_demo.py` 同一组数字）：A 额度 1,500,000、已付 600,000、
+待确认 0、余下 900,000；B 额度 700,000（演示中下调过）、已付 600,000、
+待确认 0、余下 100,000；A+B 成功付款合计 1,200,000 分（¥12,000.00），
+所有账户无透支，重启后上述结果不变。
 
 ---
 
