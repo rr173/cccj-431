@@ -1,0 +1,178 @@
+"""SQLite 持久化层。
+
+只用标准库。所有写操作在 app 层的全局写锁内进行，配合 SQLite 的
+SERIALIZABLE 事务，保证拆并案、名册复核、开票等动作读到的票箱与
+听证结论始终属于同一轮（同一 case_round）。
+"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('collecting', 'closed')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clauses (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES proposals(id),
+    code TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (proposal_id, code)
+);
+
+-- 条款当前归属（稳定编号，全局唯一；一个条款同一时刻只能归一个议案/子案）
+CREATE TABLE IF NOT EXISTS clause_placements (
+    clause_id TEXT PRIMARY KEY REFERENCES clauses(id),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('proposal', 'case')),
+    scope_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vote_cases (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('active', 'opened', 'superseded')),
+    round_no INTEGER NOT NULL,
+    superseded_by TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cases_status ON vote_cases(status);
+
+CREATE TABLE IF NOT EXISTS case_origins (
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    proposal_id TEXT REFERENCES proposals(id),
+    source_case_id TEXT REFERENCES vote_cases(id),
+    PRIMARY KEY (case_id, proposal_id, source_case_id)
+);
+
+CREATE TABLE IF NOT EXISTS case_clauses (
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    clause_id TEXT NOT NULL REFERENCES clauses(id),
+    PRIMARY KEY (case_id, clause_id)
+);
+CREATE INDEX IF NOT EXISTS idx_case_clauses_clause ON case_clauses(clause_id);
+
+CREATE TABLE IF NOT EXISTS materials (
+    id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES proposals(id),
+    case_id TEXT REFERENCES vote_cases(id),
+    resident_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('per_clause', 'bundled')),
+    submitted_at TEXT NOT NULL,
+    is_deferred INTEGER NOT NULL DEFAULT 0,
+    deferred_reason TEXT,
+    original_scope_snapshot TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_materials_resident ON materials(resident_id);
+CREATE INDEX IF NOT EXISTS idx_materials_proposal ON materials(proposal_id);
+
+CREATE TABLE IF NOT EXISTS material_clauses (
+    material_id TEXT NOT NULL REFERENCES materials(id),
+    clause_id TEXT NOT NULL REFERENCES clauses(id),
+    PRIMARY KEY (material_id, clause_id)
+);
+
+-- 连带意见被拆开后的重述（只对明确覆盖的条款生效；逐条重述优先）
+CREATE TABLE IF NOT EXISTS restatements (
+    id TEXT PRIMARY KEY,
+    material_id TEXT NOT NULL REFERENCES materials(id),
+    clause_id TEXT NOT NULL REFERENCES clauses(id),
+    position TEXT NOT NULL CHECK (position IN ('support', 'oppose', 'abandon')),
+    resident_id TEXT NOT NULL,
+    case_round_no INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (material_id, clause_id, created_at)
+);
+CREATE INDEX IF NOT EXISTS idx_rest_mat ON restatements(material_id);
+
+-- 居民对某个（轮次的）子案整体放弃表态：一次即可
+CREATE TABLE IF NOT EXISTS waivers (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    round_no INTEGER NOT NULL,
+    resident_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (case_id, round_no, resident_id)
+);
+
+-- 获准补交及期限
+CREATE TABLE IF NOT EXISTS late_grants (
+    id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('proposal', 'case')),
+    scope_id TEXT NOT NULL,
+    resident_id TEXT NOT NULL,
+    deadline TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_grants ON late_grants(scope_type, scope_id, resident_id);
+
+CREATE TABLE IF NOT EXISTS roster_members (
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    member_id TEXT NOT NULL,
+    name TEXT,
+    PRIMARY KEY (case_id, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS ballots (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    member_id TEXT NOT NULL,
+    vote TEXT NOT NULL CHECK (vote IN ('yes', 'no', 'abstain')),
+    case_round_at_cast INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (case_id, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS openings (
+    case_id TEXT PRIMARY KEY REFERENCES vote_cases(id),
+    case_round_no INTEGER NOT NULL,
+    hearing_json TEXT NOT NULL,
+    roster_json TEXT NOT NULL,
+    expected_count INTEGER NOT NULL,
+    yes_count INTEGER NOT NULL,
+    no_count INTEGER NOT NULL,
+    abstain_count INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    opened_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+"""
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    # check_same_thread=False：配合 app 层全局写锁串行化所有访问
+    conn = sqlite3.connect(
+        db_path, timeout=30, isolation_level=None, check_same_thread=False
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
