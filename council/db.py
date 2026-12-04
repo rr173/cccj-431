@@ -213,6 +213,85 @@ CREATE TABLE IF NOT EXISTS payment_details (
 CREATE INDEX IF NOT EXISTS idx_details_account ON payment_details(account_id);
 CREATE INDEX IF NOT EXISTS idx_details_contract ON payment_details(contract_id);
 CREATE INDEX IF NOT EXISTS idx_details_status ON payment_details(status);
+
+-- ============ 分项验收（合同工项清单 / 验收单 / 整改） ============
+-- 工项清单随合同登记一次性生效，之后不可增删改；price 与 commitment 合计一致。
+CREATE TABLE IF NOT EXISTS contract_items (
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    item_code TEXT NOT NULL,
+    price INTEGER NOT NULL CHECK (price > 0),
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (contract_id, item_code),
+    UNIQUE (contract_id, seq)
+);
+
+-- 同一合同内的直接前置关系（不能成环；登记时校验）。
+CREATE TABLE IF NOT EXISTS contract_item_deps (
+    contract_id TEXT NOT NULL,
+    item_code TEXT NOT NULL,
+    prereq_code TEXT NOT NULL,
+    PRIMARY KEY (contract_id, item_code, prereq_code),
+    FOREIGN KEY (contract_id, item_code)
+        REFERENCES contract_items(contract_id, item_code),
+    FOREIGN KEY (contract_id, prereq_code)
+        REFERENCES contract_items(contract_id, item_code)
+);
+CREATE INDEX IF NOT EXISTS idx_item_deps_prereq
+    ON contract_item_deps(contract_id, prereq_code);
+
+-- 验收单：valid=当前有效；revoked=被办事员按单撤销；
+-- invalidated=因上游验收单失效而连带失效（不可自动恢复）。
+-- 所有行与依据永久保留；同一工项同一时刻至多一张 valid。
+CREATE TABLE IF NOT EXISTS acceptance_certificates (
+    id TEXT PRIMARY KEY,
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    item_code TEXT NOT NULL,
+    inspection_record TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('valid', 'revoked', 'invalidated')),
+    issued_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_reason TEXT,
+    invalidated_at TEXT,
+    invalidated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_accept_contract_item
+    ON acceptance_certificates(contract_id, item_code, issued_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_valid_acceptance
+    ON acceptance_certificates(contract_id, item_code)
+    WHERE status = 'valid';
+
+-- 签发时依据的直接前置工项验收单（原依据永久保留）。
+CREATE TABLE IF NOT EXISTS acceptance_bases (
+    certificate_id TEXT NOT NULL REFERENCES acceptance_certificates(id),
+    prereq_item_code TEXT NOT NULL,
+    prereq_certificate_id TEXT NOT NULL REFERENCES acceptance_certificates(id),
+    PRIMARY KEY (certificate_id, prereq_item_code)
+);
+CREATE INDEX IF NOT EXISTS idx_accept_bases_prereq
+    ON acceptance_bases(prereq_certificate_id);
+
+-- 指令所覆盖的工项：签发当时固定记录验收单号，后续撤销/复验不改本表。
+CREATE TABLE IF NOT EXISTS payment_instruction_items (
+    instruction_id TEXT NOT NULL REFERENCES payment_instructions(id),
+    line_no INTEGER NOT NULL,
+    item_code TEXT NOT NULL,
+    acceptance_id TEXT NOT NULL REFERENCES acceptance_certificates(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    PRIMARY KEY (instruction_id, item_code),
+    UNIQUE (instruction_id, line_no)
+);
+
+-- 每条财务付款明细对各工项的占用份额（成功/待确认/失败按这里逐工项累计）。
+CREATE TABLE IF NOT EXISTS payment_detail_items (
+    detail_id TEXT NOT NULL REFERENCES payment_details(id),
+    contract_id TEXT NOT NULL REFERENCES contracts(id),
+    item_code TEXT NOT NULL,
+    acceptance_id TEXT NOT NULL REFERENCES acceptance_certificates(id),
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    PRIMARY KEY (detail_id, item_code)
+);
+CREATE INDEX IF NOT EXISTS idx_detail_items_contract_item
+    ON payment_detail_items(contract_id, item_code);
 """
 
 

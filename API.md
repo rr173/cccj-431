@@ -439,6 +439,221 @@ curl -s $BASE/funding/coverage        # 全局覆盖可行性与调配方案
 
 ---
 
+## 分项验收与整改
+
+合同可以选择附一份**工项清单**。附清单的合同（下称“分项合同”）在原有
+`POST /contracts/{id}/requests` 入口上按工项请款，并且每笔付款都绑定签发
+付款指令时仍有效的验收单。未附清单的合同（含升级前的旧库合同）行为完全
+不变：没有验收环节，仍按整份合同 `amount` 请款。
+
+### 资金与金额口径
+
+- 金额一律整数分。工项价款之和必须**恰好等于**合同 `commitment`。
+- 工项层面的“已付 / 待确认”按工项累计，**换验收单不重置**：
+  `已付(item) = Σ 成功明细中该工项份额`，
+  `待确认(item) = Σ pending 明细中该工项份额`，
+  `工项余额 = 工项价款 - 已付(item) - 待确认(item)`。
+- 合同层面仍按原来的 `承诺 - 已付 - 待确认` 限制总额；账户额度、不透支、
+  全局资金覆盖（`/funding/coverage`）规则与上文完全一致。**尚未验收**的工项
+  没有可请款额，但其价款仍作为合同承诺占用资金覆盖。
+- 一条财务明细可以按需要拆给多个工项（见 `payment_detail_items`）；对账时
+  每个工项按自己的份额各自累计。
+
+### POST /contracts —— 可附工项清单 `items`
+```json
+{
+  "case_id": "case_...", "clause_id": "clause_...",
+  "payee": "示范承包方", "commitment": 1000000,
+  "account_ids": ["ACC_MAIN"],
+  "items": [
+    {"code": "BASE",   "price": 300000},
+    {"code": "MAIN",   "price": 500000, "prereqs": ["BASE"]},
+    {"code": "FINISH", "price": 200000, "prereqs": ["MAIN"]}
+  ]
+}
+```
+- `code` 为合同内唯一编号（字母数字 `_ . -`，≤40）；
+- `price` 为正整数分；`prereqs` 为该工项的**直接前置**工项编号数组（可省略）；
+- 校验：编号唯一、价款合计 = `commitment`（否则 422）、直接前置都在清单内
+  （否则 422）、前置关系不能成环（成环 422 且错误信息给出环路径，如
+  `工项前置关系成环: X -> Y -> X`）；
+- 清单随合同登记**一次性写入并固定**，之后没有增删改接口；
+- 省略 `items` 即为原流程合同：`GET /contracts/{id}` 返回 `itemized=false`。
+
+### POST /contracts/{contract_id}/acceptances —— 签发验收单
+办事员凭检查记录给某工项签发验收单。
+```json
+{"item_code": "MAIN", "inspection_record": "IR-MAIN-002"}
+// 201
+{
+  "acceptance_id": "acc_...", "acceptance_no": "acc_...",
+  "contract_id": "ct_...", "item_code": "MAIN",
+  "inspection_record": "IR-MAIN-002",
+  "status": "valid", "issued_at": "...",
+  "revoked_at": null, "revoked_reason": null,
+  "invalidated_at": null, "invalidated_by": null,
+  "bases": [{"item_code": "BASE", "acceptance_id": "acc_..."}],
+  "funded": {"paid": 0, "pending_confirmation": 0, "failed": 0}
+}
+```
+- 所有**直接前置**工项必须各自已有 `valid` 验收单，否则 409；签发时把每张
+  依据单号写入 `acceptance_bases`，永久可查（响应 `bases`）；
+- 该工项已有 `valid` 验收单时**不得重复签发**（409），需先按单撤销；
+- 合同非 `open`（已结项）→ 409；合同无 `items` → 409；
+- `inspection_record` 必填（检查记录编号或说明，≤2000 字符）。
+
+### POST /acceptances/{acceptance_id}/revoke —— 撤销验收并整改
+```json
+{"reason": "基础工程隐蔽验收记录不实，需整改"}
+// 200
+{
+  "acceptance_id": "acc_...", "status": "revoked", "item_code": "BASE",
+  "revoked_at": "...", "reason": "基础工程隐蔽验收记录不实，需整改",
+  "invalidated_downstream": [
+    {"acceptance_id": "acc_...", "item_code": "MAIN"},
+    {"acceptance_id": "acc_...", "item_code": "FINISH"}
+  ]
+}
+```
+- `reason` 必填；只有当前 `valid` 的单可撤销（否则 409）；合同已结项 → 409；
+- 依赖这张单的**直接与间接**下游验收全部置为 `invalidated`，其他工项不受影响；
+- 所有单（含被撤销、被连带失效）与原依据永久保留；
+- **撤销不改已发指令**：`payment_instructions` / `payment_details` 连同工项
+  份额保持原样，财务仍按原 `payd_...` 明细号回报。
+- 整改后可为各工项**逐张**签发新验收单；失效的下游**不会**因为上游重新验收
+  通过而自动恢复，必须重新签发。
+
+### GET /contracts/{contract_id}/acceptances —— 按合同查验收视图
+返回每个工项的 `price / prereqs / current_acceptance_id /
+eligible_for_new_request / blocked_by_prereqs / amounts{paid, pending_confirmation,
+failed, remaining_requestable} / requestable_now / acceptances[历史]`，以及
+`summary`：`price_total`、`paid_total`、`pending_total`、
+`eligible_requestable_total`（目前具备验收资格且尚有余额的工项合计）、
+`items_without_valid_acceptance`、`items_not_eligible`。
+`requestable_now` 在合同结项或验收失效时为 0。合同无清单 → 409。
+
+### GET /contracts/{contract_id}/items/{item_code}
+单个工项的验收历史与当前状态（结构 = `history` + `current_acceptance_id`
++ `state`，与上面的工项条目一致）。`GET /acceptances/{acceptance_id}` 查单张。
+
+### POST /contracts/{contract_id}/requests —— 分项请款
+**仍是原来的请款入口**，但新请求必须用 `items` 逐项指定验收单号与本次金额：
+```json
+{
+  "request_no": "REQ-ITEM-001",
+  "items": [
+    {"item_code": "BASE", "acceptance_id": "acc_base", "amount": 180000},
+    {"item_code": "MAIN", "acceptance_id": "acc_main", "amount": 200000}
+  ],
+  "allocations": [
+    {"account_id": "ACC_MAIN", "amount": 180000},
+    {"account_id": "ACC_SUB",  "amount": 200000}
+  ]
+}
+```
+- 一笔可含多个工项；同一工项在一条请求中最多出现一次（否则 422）；
+- 每张验收单必须在**签发付款指令时**有效，且必须确为该工项当前的有效单
+  （否则 409）；未附清单的合同不接受 `items`，仍用 `amount`；
+- 每项 `amount` ≤ 该工项余额（价款 - 已付 - 待确认，按工项累计、换单不重置），
+  否则 422；`amount` 合计 ≤ 合同 `remaining_requestable`；
+- `allocations` 规则不变（可省略由服务端自动分摊、账户须在合同可用集合内、
+  不重复、合计等于总金额、逐账户不透支、发出后仍须全局覆盖）；
+- 指令中新增：
+  - `items`: `[{item_code, acceptance_id, amount}]` —— 本指令覆盖的工项、
+    原验收单与各自金额；
+  - 每条 `details[]` 内新增 `items`: 该财务明细对工项的份额；
+  - 顶层 `detail_items`: `[{detail_id, item_code, acceptance_id, amount}]`，
+    即“按财务明细号查所含工项、原验收单与金额”的索引。
+- **幂等键** =（合同，`request_no`，排序后的 `(item_code, acceptance_id,
+  amount)` 明细）。完全相同 → 200 取回原指令，**即使当前验收已失效或合同
+  已结项**；总金额相同但任一工项、验收单或金额不同 → 409；新增编号且合同已
+  结项 → 409。
+
+指令对象示例（分项合同）：
+```json
+{
+  "instruction_id": "ins_...", "request_no": "REQ-ITEM-001",
+  "contract_id": "ct_...", "payee": "示范承包方",
+  "amount": 380000, "amount_unit": "cent", "status": "issued",
+  "itemized": true,
+  "items": [
+    {"item_code": "BASE", "acceptance_id": "acc_base", "amount": 180000},
+    {"item_code": "MAIN", "acceptance_id": "acc_main", "amount": 200000}
+  ],
+  "details": [
+    {"detail_id": "payd_...", "line_no": 1, "account_id": "ACC_MAIN",
+     "amount": 180000, "status": "pending",
+     "items": [{"item_code": "BASE", "acceptance_id": "acc_base", "amount": 180000}]}
+  ],
+  "detail_items": [
+    {"detail_id": "payd_...", "item_code": "BASE",
+     "acceptance_id": "acc_base", "amount": 180000}
+  ],
+  "totals": {"pending_confirmation": 380000, "paid": 0, "failed": 0}
+}
+```
+
+### 财务回执（分项合同）
+`POST /payment-details/{detail_id}/reports` 规则不变（终态唯一、重复幂等、
+冲突 409）；响应与 `GET /payment-details/{id}` 额外返回 `items`：该明细对工项的
+份额。**成功**份额留在原工项的已付账上；**失败**份额只解除该明细对各工项的
+占用，工项余额随之恢复，能否重新请款取决于当时该工项的有效验收与合同状态。
+撤销或重新验收都不会改写既有指令与明细。
+
+### 可复跑的分项验收/整改例子
+```bash
+python3 -I scripts/acceptance_demo.py   # 中文讲解 + 自动启停/重启，含撤销后处理在途请款
+python3 -I scripts/acceptance_e2e_test.py  # 81 项断言的验收测试（含并发/重启）
+```
+
+curl 版最小走查（在已通过子案 `$CASE_ID` / `$CLAUSE_C1` 之上，假设
+`ACC_MAIN` 已登记）：
+
+```bash
+BASE=http://127.0.0.1:8000
+# 1) 登记分项合同（价款合计必须等于承诺额）
+curl -s -X POST $BASE/contracts -H 'Content-Type: application/json' -d "{
+  \"case_id\":\"$CASE_ID\",\"clause_id\":\"$CLAUSE_C1\",\"payee\":\"示范承包方\",
+  \"commitment\":1000000,\"account_ids\":[\"ACC_MAIN\"],
+  \"items\":[{\"code\":\"BASE\",\"price\":300000},
+            {\"code\":\"MAIN\",\"price\":500000,\"prereqs\":[\"BASE\"]},
+            {\"code\":\"FINISH\",\"price\":200000,\"prereqs\":[\"MAIN\"]}]}"
+CT=ct_xxxx
+
+# 2) 签发验收：BASE 先签，MAIN 才能签（响应 bases 记下依据单号）
+curl -s -X POST $BASE/contracts/$CT/acceptances -H 'Content-Type: application/json' \
+  -d '{"item_code":"BASE","inspection_record":"IR-BASE-001"}'
+ACC_BASE=acc_xxxx
+curl -s -X POST $BASE/contracts/$CT/acceptances -H 'Content-Type: application/json' \
+  -d '{"item_code":"MAIN","inspection_record":"IR-MAIN-002"}'
+ACC_MAIN_CERT=acc_yyyy
+
+# 3) 一笔请款覆盖两个工项，各带验收单号与本次金额
+curl -s -X POST $BASE/contracts/$CT/requests -H 'Content-Type: application/json' -d "{
+  \"request_no\":\"REQ-ITEM-001\",
+  \"items\":[{\"item_code\":\"BASE\",\"acceptance_id\":\"$ACC_BASE\",\"amount\":180000},
+            {\"item_code\":\"MAIN\",\"acceptance_id\":\"$ACC_MAIN_CERT\",\"amount\":200000}]}"
+D_MAIN=payd_xxxx   # 从响应 details[].detail_id 取
+
+# 4) 已交财务后才发现 BASE 验收有误：按单撤销并记原因（指令不变）
+curl -s -X POST $BASE/acceptances/$ACC_BASE/revoke -H 'Content-Type: application/json' \
+  -d '{"reason":"基础工程隐蔽验收记录不实，需整改"}'
+curl -s $BASE/contracts/$CT/instructions/REQ-ITEM-001   # 仍指向 $ACC_BASE
+
+# 5) 财务按原明细号回报；成功记该工项已付，失败解除该工项占用
+curl -s -X POST $BASE/payment-details/$D_MAIN/reports -H 'Content-Type: application/json' \
+  -d '{"result":"failed"}'
+
+# 6) 整改后逐张重新验收（下游不会自动恢复），再凭新单请款
+curl -s -X POST $BASE/contracts/$CT/acceptances -H 'Content-Type: application/json' \
+  -d '{"item_code":"BASE","inspection_record":"IR-BASE-002"}'
+curl -s -X POST $BASE/contracts/$CT/acceptances -H 'Content-Type: application/json' \
+  -d '{"item_code":"MAIN","inspection_record":"IR-MAIN-003"}'
+curl -s $BASE/contracts/$CT/acceptances    # 按合同查历史/当前可用/已付/待确认/可请款
+```
+
+---
+
 ## 运维
 
 ### GET /health

@@ -26,6 +26,7 @@ from .domain import DomainError
 MAX_AMOUNT_CENTS = 10**15
 REQUEST_NO_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
+ITEM_CODE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,40}$")
 DETAIL_STATUSES = ("pending", "success", "failed")
 REPORT_RESULTS = ("success", "failed")
 
@@ -58,6 +59,47 @@ def validate_account_id(account_id: Any) -> str:
             "account_id 只能含字母、数字、下划线、点、连字符（1-40）", 400
         )
     return account_id
+
+
+def validate_item_code(item_code: Any) -> str:
+    if not isinstance(item_code, str) or not ITEM_CODE_RE.match(item_code):
+        raise DomainError(
+            "工项编号只能含字母、数字、下划线、点、连字符（1-40）", 400
+        )
+    return item_code
+
+
+def item_cycle_path(prereqs: dict[str, list[str]]) -> list[str] | None:
+    """在"工项→直接前置工项"图中找一条环路（无环返回 None）。
+
+    以颜色标记做深度优先遍历；遇到仍在栈上的节点即说明成环，返回
+    从环入口到重复节点的路径（含两端），便于错误信息直接指出环。
+    """
+    color: dict[str, int] = {}
+    stack: list[str] = []
+
+    def dfs(node: str) -> list[str] | None:
+        color[node] = 1
+        stack.append(node)
+        for dep in prereqs.get(node, []):
+            c = color.get(dep, 0)
+            if c == 0:
+                found = dfs(dep)
+                if found is not None:
+                    return found
+            elif c == 1:
+                idx = stack.index(dep)
+                return stack[idx:] + [dep]
+        stack.pop()
+        color[node] = 2
+        return None
+
+    for node in prereqs:
+        if color.get(node, 0) == 0:
+            found = dfs(node)
+            if found is not None:
+                return found
+    return None
 
 
 class _Edge:

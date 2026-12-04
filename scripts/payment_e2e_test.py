@@ -120,7 +120,7 @@ def start_server(db_path: str, port: int):
 
 
 def setup_passed_case(c: Client, title: str, codes=("C1",), members=3, all_yes=True):
-    """走完整议事流程造出一个已公布且通过的子案，返回 (pid, case_id, clause_ids)。"""
+    """走完整议事流程造出一个已公布且通过的子案，返回 (pid, case_id, clause_ids, passed)。"""
     _, p = c.post("/proposals", {"title": title}, 201)
     pid = p["proposal_id"]
     cids = []
