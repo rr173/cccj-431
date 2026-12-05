@@ -292,6 +292,134 @@ CREATE TABLE IF NOT EXISTS payment_detail_items (
 );
 CREATE INDEX IF NOT EXISTS idx_detail_items_contract_item
     ON payment_detail_items(contract_id, item_code);
+
+-- ============ 工作日路网 / 封路通告 / 施工占道许可 ============
+-- 每个工作日登记一张固定路网：道路为无向边，两端点即节点；
+-- 出入口在初始路网中必须都能到达外部接入点。时间一律为当天整数分钟，
+-- 区间左闭右开 [start, end)，1440 为日终。
+CREATE TABLE IF NOT EXISTS workdays (
+    id TEXT PRIMARY KEY,
+    external_point TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS road_segments (
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    road_id TEXT NOT NULL,
+    endpoint_a TEXT NOT NULL,
+    endpoint_b TEXT NOT NULL,
+    PRIMARY KEY (workday_id, road_id)
+);
+
+CREATE TABLE IF NOT EXISTS workday_entrances (
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    node_id TEXT NOT NULL,
+    PRIMARY KEY (workday_id, node_id)
+);
+
+-- 预定封路通告：可覆盖多段道路与多个时间段。status=active 的通告
+-- 取并集生效；撤销只解除该通告自身覆盖，重叠的其他通告仍然有效。
+-- 整份更换时保留历史版本（closure_notices.revision 递增）。
+CREATE TABLE IF NOT EXISTS closure_notices (
+    id TEXT PRIMARY KEY,
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoke_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_closures_workday
+    ON closure_notices(workday_id, status);
+
+CREATE TABLE IF NOT EXISTS closure_notice_roads (
+    notice_id TEXT NOT NULL REFERENCES closure_notices(id),
+    road_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (notice_id, road_id)
+);
+
+CREATE TABLE IF NOT EXISTS closure_notice_intervals (
+    notice_id TEXT NOT NULL REFERENCES closure_notices(id),
+    seq INTEGER NOT NULL,
+    start_min INTEGER NOT NULL,
+    end_min INTEGER NOT NULL,
+    PRIMARY KEY (notice_id, seq)
+);
+
+-- 整份更换封路通告时保留被替换版本，原覆盖范围可追溯。
+CREATE TABLE IF NOT EXISTS closure_notice_revisions (
+    notice_id TEXT NOT NULL REFERENCES closure_notices(id),
+    revision INTEGER NOT NULL,
+    roads_json TEXT NOT NULL,
+    intervals_json TEXT NOT NULL,
+    replaced_at TEXT NOT NULL,
+    PRIMARY KEY (notice_id, revision)
+);
+
+-- 工程条款：每项申请必须关联一个已公布通过的子案条款。
+CREATE TABLE IF NOT EXISTS work_terms (
+    id TEXT PRIMARY KEY,
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    case_id TEXT NOT NULL REFERENCES vote_cases(id),
+    clause_id TEXT NOT NULL REFERENCES clauses(id),
+    title TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_work_terms_workday ON work_terms(workday_id);
+
+CREATE TABLE IF NOT EXISTS work_term_roads (
+    term_id TEXT NOT NULL REFERENCES work_terms(id),
+    road_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (term_id, road_id)
+);
+
+-- 备选施工时段（按偏好排列，seq=0 最优先）。
+CREATE TABLE IF NOT EXISTS work_term_windows (
+    term_id TEXT NOT NULL REFERENCES work_terms(id),
+    seq INTEGER NOT NULL,
+    start_min INTEGER NOT NULL,
+    end_min INTEGER NOT NULL,
+    PRIMARY KEY (term_id, seq)
+);
+
+-- 施工占道申请：办事员一次签发时按受理顺序逐项比较备选，取首个可行组合；
+-- 无法为整批找到安排时整批不签发（申请记录也不留）。
+CREATE TABLE IF NOT EXISTS work_applications (
+    id TEXT PRIMARY KEY,
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    term_id TEXT NOT NULL REFERENCES work_terms(id),
+    seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 许可：签发后条款、道路、时段与受理顺序固定；撤销仅改本行状态。
+CREATE TABLE IF NOT EXISTS permits (
+    id TEXT PRIMARY KEY,
+    workday_id TEXT NOT NULL REFERENCES workdays(id),
+    application_id TEXT NOT NULL REFERENCES work_applications(id),
+    term_id TEXT NOT NULL REFERENCES work_terms(id),
+    case_id TEXT NOT NULL,
+    clause_id TEXT NOT NULL,
+    start_min INTEGER NOT NULL,
+    end_min INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    issued_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoke_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_active_permit_application
+    ON permits(application_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_permits_workday ON permits(workday_id, status);
+
+CREATE TABLE IF NOT EXISTS permit_roads (
+    permit_id TEXT NOT NULL REFERENCES permits(id),
+    road_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY (permit_id, road_id)
+);
 """
 
 

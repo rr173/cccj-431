@@ -3,7 +3,8 @@
 零第三方依赖的 Python 标准库 JSON HTTP 服务，支持把一件已收完材料的议案
 拆成若干独立表决子案，全程说清每条意见来自谁、在哪个轮次有效；议案通过后
 还支持登记共用资金账户与执行合同、向财务发出付款指令、回收逐条回执并完成
-付款对账（整数分、资金覆盖校验、幂等、并发与重启续账）。
+付款对账（整数分、资金覆盖校验、幂等、并发与重启续账）；并为已通过工程的
+施工协调提供施工占道许可：固定路网、封路通告与批量签发、全天通行核对。
 
 ## 快速开始
 
@@ -25,6 +26,7 @@ python3 -I run_server.py --port 8000 --db data/council.db
 python3 -I scripts/e2e_test.py            # 议事表决主流程：53 项断言（含重启核对）
 python3 -I scripts/payment_e2e_test.py    # 合同付款对账：97 项断言（含并发竞争与重启续账）
 python3 -I scripts/acceptance_e2e_test.py # 分项验收/整改/分项请款：81 项断言（含并发与重启）
+python3 -I scripts/works_e2e_test.py      # 施工占道许可：62 项断言（含并发与重启）
 ```
 
 ## 可复跑的付款对账例子
@@ -32,6 +34,7 @@ python3 -I scripts/acceptance_e2e_test.py # 分项验收/整改/分项请款：8
 ```bash
 python3 -I scripts/payment_demo.py
 python3 -I scripts/acceptance_demo.py     # 分项验收 + 撤销上游后在途请款处理
+python3 -I scripts/works_demo.py          # 施工占道签发与封路通告冲突示例
 ```
 
 `payment_demo.py` 自动在临时目录启动服务、走通"议案→开票通过→登记账户/合同→请款
@@ -82,6 +85,26 @@ python3 -I scripts/acceptance_demo.py     # 分项验收 + 撤销上游后在途
 | 撤销不改已发指令、回执按原明细 | 撤销/复验只改 `acceptance_certificates`；`payment_details`/明细份额不变，财务按原 `payd_` 号回报；成功计入原工项已付，失败只解除该明细的工项占用 |
 | 分项并发与重启 | 所有验收/撤销/请款/结项/回执都在同一全局写锁 + `BEGIN IMMEDIATE` 事务内；`acceptance_e2e_test.py` 覆盖签单/撤销/请款/回执/结项并发与重启续办 |
 
+### 施工占道许可
+
+| 需求 | 实现方式 |
+| --- | --- |
+| 工作日固定路网、每段道路独立编号与两端点 | `workdays` + `road_segments` + `workday_entrances`；道路为无向边，登记后不可改 |
+| 出入口初始都能到外部接入点 | `POST /workdays` 在写库前用 BFS 校验全部出入口，缺口返回 422 与 `details` |
+| 通告可多路多时段、单独登记 | `closure_notices` + `closure_notice_roads` + `closure_notice_intervals`，一份通告多个 `[start,end)` |
+| 通告按并集生效、撤销只解除自己 | 每次都按 `status=active` 通告重算并集；`revoke` 只改该通告状态，重叠的其他通告仍封闭 |
+| 整份更换通告 | `PUT /closure-notices/{id}/replace`：旧内容写入 `closure_notice_revisions`、`revision`+1，可乐观校验版本 |
+| 每项申请关联已公布通过的工程条款 | `work_terms` 校验子案 `opened` 且 `passed=1`、条款属于该子案；道路须在路网内 |
+| 备选时段按偏好排列、选定完整时段 | `work_term_windows.seq` 即偏好顺序；许可记录一个 `[start,end)` 覆盖所列全部道路 |
+| 同道路施工/通告不得时间重叠 | `works.find_conflicts` 对候选占道与全部有效通告、已签发许可、已选申请做半开区间交叉判定 |
+| 全天出入口可达外部、路径可随时间变化 | `works.connectivity_failure` 只在时段端点处分段判定；`GET /workdays/{id}/occupancy?minute=` 用 BFS 给出实际道路编号路径 |
+| 整批共同判定、按申请顺序取最前可行组合 | `works.solve_batch` 按 `(申请序号, 时段序号)` 字典序 DFS，冲突/断连只增不减可安全剪枝；首个完整解即最前可行组合 |
+| 无法安排时整批不签发 | 求解失败抛 409，事务回滚，任何申请与许可都不落库；`details` 逐项给出诊断 |
+| 许可保留条款/道路/签发时时段、按号撤销 | `permits` + `permit_roads` 签发后固定；`POST /permits/{id}/revoke` 只改本行，其他许可原时段不变 |
+| 登记/更换通告时与许可一起核对 | 登记与更换路径都先查与有效许可的占道冲突，再做「有效通告（含拟生效内容）+ 许可」全天连通判定；不通过整次拒绝 |
+| 并发可解释为完整受理顺序 | 全局写锁 + `BEGIN IMMEDIATE` 串行入口；每次变更在同一事务读取当时的通告/许可，后者基于前者已提交状态判定 |
+| 重启后可查通告/许可/撤销与路径 | 全部状态落 SQLite；`works_e2e_test.py` 重启后核对版本、撤销状态、有效时段与 550 分路径 |
+
 ### 轮次（round）说明
 
 - 子案从第 1 轮开始；重述、放弃、补交许可、名册复核等都会让轮次 +1。
@@ -121,14 +144,25 @@ python3 -I scripts/acceptance_demo.py     # 分项验收 + 撤销上游后在途
 17. `GET /contracts/{id}/acceptances`、`GET /contracts/{id}/items/{item_code}`
     查验收历史、当前可用验收单、各工项已付/待确认/可请款额。
 
+施工占道许可（工程通过后）：
+
+18. `POST /workdays` 登记工作日固定路网，`POST /workdays/{id}/terms` 关联通过条款与道路/备选时段；
+19. `POST /workdays/{id}/closure-notices` 登记封路通告，`PUT /closure-notices/{id}/replace`
+    整份更换，`POST /closure-notices/{id}/revoke` 撤销；
+20. `POST /workdays/{id}/permits` 一次签发一组许可（按申请顺序取最前可行组合，
+    不可行整批不签发），`POST /permits/{id}/revoke` 按号撤销；
+21. `GET /workdays/{id}/occupancy?minute=550` 查当时封闭/占用道路与每个出入口的
+    实际可通行路径，`GET /workdays/{id}/check` 做全天逐段核对。
+
 ## 目录结构
 
 ```
 council/
-  db.py          SQLite schema 与事务（含付款/对账/分项验收表）
+  db.py          SQLite schema 与事务（含付款/对账/分项验收/路网与占道许可表）
   domain.py      听证结论计算、轮次与发布条件等纯领域规则
   payments.py    整数分校验、资金覆盖最大流、工项前置成环检测
-  app.py         HTTP 路由与用例编排（议事 + 付款对账 + 分项验收/整改）
+  works.py       路网连通性、时段并集、占道冲突与批量选时（字典序最优）
+  app.py         HTTP 路由与用例编排（议事 + 付款对账 + 分项验收/整改 + 施工占道）
   __main__.py    启动入口
 run_server.py    显式路径启动器（支持 python3 -I）
 scripts/e2e_test.py          议事表决端到端验收测试（53 项）
@@ -136,5 +170,7 @@ scripts/payment_e2e_test.py  付款对账端到端验收测试（97 项，含并
 scripts/payment_demo.py      可复跑的付款对账讲解示例（自动启停+重启）
 scripts/acceptance_e2e_test.py 分项验收/整改/分项请款验收测试（81 项，含并发/重启）
 scripts/acceptance_demo.py   分项验收讲解示例（撤销上游后在途请款如何处理）
-API.md           接口文档（含付款对账与分项验收章节与 curl 例子）
+scripts/works_e2e_test.py    施工占道许可验收测试（62 项，含并发/重启）
+scripts/works_demo.py        施工占道签发与封路通告冲突讲解示例
+API.md           接口文档（含付款对账、分项验收与施工占道许可章节及 curl 例子）
 ```

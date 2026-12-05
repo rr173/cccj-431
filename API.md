@@ -654,6 +654,163 @@ curl -s $BASE/contracts/$CT/acceptances    # 按合同查历史/当前可用/已
 
 ---
 
+## 施工占道许可
+
+为某个工作日登记固定路网后，交通管理人员可登记/整份更换/撤销预定封路通告；
+办事员一次性签发同日的一组施工占道许可，签发与通告变更都在同一事务内核对
+占道冲突与全天通行条件。时间一律是**当天整数分钟**，时段左闭右开
+`[start, end)`，`1440` 为日终。
+
+术语：
+- **道路**是无向边，有独立 `road_id` 与两个端点；出入口是节点，
+  `external_point` 是外部接入点。
+- **有效占道** = 所有 `status=active` 封路通告覆盖的（道路 × 时段）∪
+  所有 `status=active` 许可的（道路 × 时段）。同一道路上的施工不得与其中
+  任何一项在时间上重叠。
+- **通告按并集生效**：撤销一份通告只移除它自己的覆盖，重叠的其他通告
+  仍然封闭。
+- **通行条件**：全天每个出入口都要能沿未封闭/未占用的道路到达
+  `external_point`；可通行路径允许随时间变化。
+
+### POST /workdays —— 登记工作日固定路网
+```json
+{
+  "workday_id": "2026-12-07",          // 可省略，服务端生成 day_xxx
+  "external_point": "EXT",
+  "roads": [
+    {"road_id": "R1", "endpoints": ["E1", "A"]},
+    {"road_id": "R2", "endpoints": ["A", "EXT"]},
+    {"road_id": "R3", "endpoints": ["E2", "B"]},
+    {"road_id": "R4", "endpoints": ["B", "EXT"]},
+    {"road_id": "R5", "endpoints": ["A", "B"]}
+  ],
+  "entrances": ["E1", "E2"]
+}
+```
+- 道路编号、端点、出入口、外部接入点在登记时固定；同 `workday_id` 不可重复登记（409）。
+- 登记时校验：每段道路两端点不同；`external_point` 在路网节点内；每个出入口在
+  **初始路网**中都能到达外部接入点，否则 422 且 `details` 给出缺口。
+```json
+// 201（节选）
+{"workday_id": "2026-12-07", "external_point": "EXT",
+ "roads": [{"road_id": "R1", "endpoints": ["E1", "A"], ...}, ...],
+ "entrances": ["E1", "E2"],
+ "entry_check": {"all_entrances_reach_external": true}}
+```
+
+### GET /workdays 、GET /workdays/{id}
+列表 / 单日总览（路网、工程条款、全部通告与许可，含已撤销）。
+
+### POST /workdays/{id}/terms —— 登记工程条款
+每项占道申请关联一个**已公布通过**的子案条款，并列出要占用的道路与按偏好排列
+的备选时段（`seq=0` 最优先）。
+```json
+{"case_id": "case_xxx", "clause_id": "clause_xxx", "title": "滨河路管网",
+ "roads": ["R1"],
+ "windows": [{"start": 480, "end": 600}, {"start": 1200, "end": 1320}]}
+```
+- 子案必须 `status=opened` 且 `passed=true`，条款属于该子案，否则 409/422。
+- 道路必须在该日路网内（422）；时段须满足 `0 ≤ start < end ≤ 1440`（400）。
+
+### POST /workdays/{id}/closure-notices —— 登记封路通告
+```json
+{"notice_id": "N1",            // 可省略，服务端生成 closure_xxx
+ "roads": ["R3", "R5"],
+ "intervals": [{"start": 0, "end": 300}, {"start": 600, "end": 700}]}
+```
+一份通告可覆盖多段道路与多个时段。登记时在同一事务内核对：
+1. 与**已签发许可**在任一道路、任一时段重叠 → 409（`details` 逐条列出道路与重叠区间）；
+2. 与**全部有效通告 + 已签发许可**合并后，会使某出入口断连 → 409（`details` 给出
+   出入口与断连分钟段）。
+
+两项任一不满足则整次登记拒绝，不落库。
+
+### PUT /closure-notices/{id}/replace —— 整份更换
+请求体可只给 `roads` 或只给 `intervals`（缺省沿用原值），也可带
+`expected_revision` 做乐观校验（冲突 409）。旧版本写入
+`closure_notice_revisions`，`revision` +1。核对规则与登记相同（用**拟生效的新内容**
+替换原通告后，再与已签发许可一起判定）；失败时原通告与全部许可保持有效。
+
+### POST /closure-notices/{id}/revoke —— 撤销通告
+```json
+{"reason": "提前完工"}
+```
+只把该通告置为 `revoked`；它在道路上的覆盖立即解除，但重叠的其他有效通告
+继续生效。重复撤销幂等回显。
+
+### POST /workdays/{id}/permits —— 一次签发一组占道许可
+```json
+{"applications": [
+  {"term_id": "term_xxx"},                                  // 沿用条款上的道路/备选时段
+  {"term_id": "term_yyy", "roads": ["R5"],                  // 也可为申请单独指定
+   "windows": [{"start": 480, "end": 600}, {"start": 1200, "end": 1320}]}
+]}
+```
+- 每项申请关联一个条款，选定**一个完整时段**，从开始到结束占用所列道路。
+- 整批共同判定：按申请顺序逐项比较各备选时段的位置，取**排在最前的可行组合**
+  （即按 `(申请序号, 时段序号)` 字典序最小、且满足全部约束的组合）。
+- 约束：与所有有效通告、已签发许可及其他已选申请在同一道路上不重叠；合并后
+  全天每个出入口可达外部接入点。
+- 找不到组合时不签发**任何**许可（409），`details` 逐申请逐时段说明冲突或断连。
+- 成功时每项写入一条 `permits` 记录（条款、道路、签发时选定的时段、`application_id`、
+  受理顺序固定）。
+```json
+// 201（节选）
+{"issued_count": 1, "batch_accepted": true,
+ "permits": [{"permit_id": "permit_xxx", "term_id": "term_xxx",
+              "clause_id": "clause_xxx", "roads": ["R1"],
+              "start": 480, "end": 600, "interval": {"start": 480, "end": 600},
+              "status": "active"}],
+ "selection": [{"application_index": 0, "chosen_window_index": 0,
+                "window": {"start": 480, "end": 600}, "alternative_count": 2}]}
+```
+
+### POST /permits/{id}/revoke —— 按许可号撤销
+```json
+{"reason": "施工计划调整"}
+```
+被撤销许可的道路占用即解除；**其他已签发许可保持原时段不变**。重复撤销幂等。
+
+### GET /permits/{id}、GET /closure-notices/{id}
+单条许可 / 通告，含撤销状态与历史（通告含被替换版本）。
+
+### GET /workdays/{id}/occupancy?minute=550
+给定分钟：
+- `closed_by_notices`：当时被有效通告封闭的道路；
+- `occupied_by_permits`：当时被有效许可占用的道路；
+- `blocked_roads`：两者并集；
+- `entrances[]`：每个出入口一条实际可通行路径，以 `path_roads` 道路编号序列
+  与 `path_nodes` 节点序列列出；不可达时 `reachable=false`。
+```json
+{"minute": 550, "closed_by_notices": ["R5"], "occupied_by_permits": ["R1"],
+ "blocked_roads": ["R1", "R5"],
+ "entrances": [{"entrance": "E1", "reachable": true,
+                "path_roads": ["R8", "R9"], "path_nodes": ["E1", "D", "EXT"]},
+               {"entrance": "E2", "reachable": true,
+                "path_roads": ["R3", "R4"], "path_nodes": ["E2", "B", "EXT"]}]}
+```
+`minute` 取 `0..1440`；`1440` 仅表示日终瞬间，不属于任何 `[start, end)` 时段。
+
+### GET /workdays/{id}/check
+按道路集合发生变化的时段逐段核对当前状态（有效通告 ∪ 已签发许可），返回
+`all_entrances_reachable_all_day`、`first_failure`（若有）与各分钟段的
+`blocked_roads` / `all_reachable`。
+
+### 并发与重启
+- 所有变更走全局写锁 + `BEGIN IMMEDIATE` 事务，入口处串行；每次签发或通告变更
+  都在同一事务内读取当时的有效通告与许可，因此并发结果总能按某个**完整受理顺序**
+  解释：先受理的动作生效，后受理的要么整项成功、要么整次被拒。
+- 通告、许可、撤销状态与版本全部落 SQLite；重启后 `GET /workdays/{id}`、
+  `GET /workdays/{id}/occupancy?minute=` 仍可查询。
+
+### 可复跑的签发与封路通告冲突示例
+```bash
+python3 -I scripts/works_demo.py       # 中文讲解：路网→条款→通告→批量签发→冲突→重启
+python3 -I scripts/works_e2e_test.py   # 62 项断言的验收测试（含并发与重启）
+```
+
+---
+
 ## 运维
 
 ### GET /health

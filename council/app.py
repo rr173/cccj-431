@@ -12,10 +12,11 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import db as dbmod
 from . import payments as pay
+from . import works
 from .domain import (
     DomainError,
     case_clause_ids,
@@ -665,7 +666,10 @@ def create_app(db_path: str):
                 with WRITE_LOCK:
                     self._route(method, path)
             except DomainError as e:
-                self._send(e.status, {"error": str(e)})
+                error: dict[str, Any] = {"error": str(e)}
+                if e.details is not None:
+                    error["details"] = e.details
+                self._send(e.status, error)
             except Exception as e:  # noqa: BLE001
                 self._send(500, {"error": f"内部错误: {e}"})
 
@@ -1067,6 +1071,98 @@ def create_app(db_path: str):
                     with dbmod.transaction(conn):
                         return self._send(200, report_detail(conn, did, self._body()))
 
+            # ---------- 工作日路网 / 封路通告 / 施工占道许可 ----------
+            if method == "POST" and path == "/workdays":
+                with dbmod.transaction(conn):
+                    return self._send(201, register_workday(conn, self._body()))
+
+            if method == "GET" and path == "/workdays":
+                rows = conn.execute(
+                    "SELECT id FROM workdays ORDER BY created_at, id"
+                ).fetchall()
+                return self._send(200, {
+                    "workdays": [workday_dict(conn, r["id"]) for r in rows]
+                })
+
+            if len(parts) == 2 and parts[0] == "workdays":
+                wid = parts[1]
+                if method == "GET":
+                    return self._send(200, workday_overview(conn, wid, None, None))
+
+            if len(parts) == 3 and parts[0] == "workdays" and parts[2] == "check":
+                wid = parts[1]
+                if method == "GET":
+                    return self._send(200, workday_check(conn, wid))
+
+            if len(parts) == 3 and parts[0] == "workdays" and parts[2] == "occupancy":
+                wid = parts[1]
+                if method == "GET":
+                    qs = parse_qs(urlparse(self.path).query)
+                    raw = qs.get("minute", [None])[0]
+                    if raw is None:
+                        raise DomainError("查询参数 minute 必填（当天整数分钟）", 400)
+                    try:
+                        minute = int(raw)
+                    except ValueError:
+                        raise DomainError("minute 必须是整数", 400)
+                    return self._send(200, occupancy_at(conn, wid, minute))
+
+            if len(parts) == 3 and parts[0] == "workdays" and parts[2] == "terms":
+                wid = parts[1]
+                if method == "POST":
+                    with dbmod.transaction(conn):
+                        return self._send(201, register_term(conn, wid, self._body()))
+
+            if len(parts) == 3 and parts[0] == "workdays" and parts[2] == "closure-notices":
+                wid = parts[1]
+                if method == "POST":
+                    with dbmod.transaction(conn):
+                        return self._send(201, register_notice(conn, wid, self._body()))
+
+            if len(parts) == 3 and parts[0] == "workdays" and parts[2] == "permits":
+                wid = parts[1]
+                if method == "POST":
+                    with dbmod.transaction(conn):
+                        return self._send(201, issue_permits(conn, wid, self._body()))
+
+            if len(parts) == 2 and parts[0] == "closure-notices":
+                nid = parts[1]
+                if method == "GET":
+                    row = conn.execute(
+                        "SELECT * FROM closure_notices WHERE id=?", (nid,)
+                    ).fetchone()
+                    if row is None:
+                        raise DomainError(f"封路通告 {nid} 不存在", 404)
+                    return self._send(200, notice_dict(conn, row))
+
+            if len(parts) == 3 and parts[0] == "closure-notices":
+                nid, action = parts[1], parts[2]
+                if method == "PUT" and action == "replace":
+                    with dbmod.transaction(conn):
+                        return self._send(200, replace_notice(conn, nid, self._body()))
+                if method == "POST" and action == "revoke":
+                    with dbmod.transaction(conn):
+                        return self._send(200, revoke_notice(conn, nid, self._body()))
+
+            if len(parts) == 2 and parts[0] == "permits":
+                pid = parts[1]
+                if method == "GET":
+                    row = conn.execute("SELECT * FROM permits WHERE id=?", (pid,)).fetchone()
+                    if row is None:
+                        raise DomainError(f"施工占道许可 {pid} 不存在", 404)
+                    return self._send(200, permit_dict(conn, row))
+
+            if len(parts) == 3 and parts[0] == "permits" and parts[2] == "revoke":
+                pid = parts[1]
+                if method == "POST":
+                    with dbmod.transaction(conn):
+                        return self._send(200, revoke_permit(conn, pid, self._body()))
+
+            if len(parts) == 2 and parts[0] == "terms":
+                tid = parts[1]
+                if method == "GET":
+                    return self._send(200, term_dict(conn, tid))
+
             if method == "GET" and path == "/events":
                 rows = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
                 return self._send(200, {
@@ -1077,6 +1173,760 @@ def create_app(db_path: str):
                 })
 
             self._send(404, {"error": f"没有匹配的路由: {method} {path}"})
+
+    # ==================== 工作日路网 / 封路通告 / 施工占道许可 ====================
+    # 并发策略：所有变更仍走全局写锁 + BEGIN IMMEDIATE（由路由层包裹）。
+    # 每次签发/通告变更都在同一事务内按"当前有效通告 + 已签发许可"重新判定，
+    # 因此并发结果总能解释为某个完整受理顺序：先进入事务者先受理，后者基于
+    # 前者已提交的库内状态判定，要么整项成功，要么整次变更被拒且不留痕迹。
+
+    def load_network(conn, workday_id: str) -> dict:
+        day = conn.execute("SELECT * FROM workdays WHERE id=?", (workday_id,)).fetchone()
+        if day is None:
+            raise DomainError(f"工作日 {workday_id} 不存在", 404)
+        roads: dict[str, tuple[str, str]] = {}
+        for r in conn.execute(
+            "SELECT road_id, endpoint_a, endpoint_b FROM road_segments "
+            "WHERE workday_id=? ORDER BY road_id",
+            (workday_id,),
+        ).fetchall():
+            roads[r["road_id"]] = (r["endpoint_a"], r["endpoint_b"])
+        entrances = [
+            r["node_id"]
+            for r in conn.execute(
+                "SELECT node_id FROM workday_entrances WHERE workday_id=? ORDER BY node_id",
+                (workday_id,),
+            ).fetchall()
+        ]
+        return {"roads": roads, "entrances": entrances, "external": day["external_point"]}
+
+    def workday_dict(conn, workday_id: str) -> dict:
+        network = load_network(conn, workday_id)
+        day = conn.execute("SELECT * FROM workdays WHERE id=?", (workday_id,)).fetchone()
+        return {
+            "workday_id": workday_id,
+            "external_point": network["external"],
+            "created_at": day["created_at"],
+            "roads": [
+                {
+                    "road_id": rid,
+                    "endpoints": [a, b],
+                    "endpoint_a": a,
+                    "endpoint_b": b,
+                }
+                for rid, (a, b) in sorted(network["roads"].items())
+            ],
+            "entrances": network["entrances"],
+            "minutes_per_day": works.MINUTES_PER_DAY,
+            "time_model": "当天整数分钟，时段左闭右开 [start, end)，1440 为日终",
+        }
+
+    def valid_day(conn, workday_id: str) -> str:
+        load_network(conn, workday_id)  # 不存在 -> 404
+        return workday_id
+
+    def notice_roads(conn, notice_id: str) -> list[str]:
+        return [
+            r["road_id"]
+            for r in conn.execute(
+                "SELECT road_id FROM closure_notice_roads WHERE notice_id=? ORDER BY seq",
+                (notice_id,),
+            ).fetchall()
+        ]
+
+    def notice_intervals(conn, notice_id: str) -> list[dict]:
+        return [
+            {"start": int(r["start_min"]), "end": int(r["end_min"])}
+            for r in conn.execute(
+                "SELECT start_min, end_min FROM closure_notice_intervals "
+                "WHERE notice_id=? ORDER BY seq",
+                (notice_id,),
+            ).fetchall()
+        ]
+
+    def notice_dict(conn, row) -> dict:
+        roads = notice_roads(conn, row["id"])
+        intervals = notice_intervals(conn, row["id"])
+        return {
+            "notice_id": row["id"],
+            "workday_id": row["workday_id"],
+            "status": row["status"],
+            "revision": int(row["revision"]),
+            "roads": roads,
+            "intervals": intervals,
+            "effective_spec": {"roads": roads, "intervals": intervals},
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "revoked_at": row["revoked_at"],
+            "revoke_reason": row["revoke_reason"],
+            "superseded_revisions": [
+                {
+                    "revision": int(r["revision"]),
+                    "roads": json.loads(r["roads_json"]),
+                    "intervals": json.loads(r["intervals_json"]),
+                    "replaced_at": r["replaced_at"],
+                }
+                for r in conn.execute(
+                    "SELECT * FROM closure_notice_revisions WHERE notice_id=? "
+                    "ORDER BY revision",
+                    (row["id"],),
+                ).fetchall()
+            ],
+        }
+
+    def active_notice_specs(conn, workday_id: str) -> list[dict]:
+        specs = []
+        for row in conn.execute(
+            "SELECT * FROM closure_notices WHERE workday_id=? AND status='active' "
+            "ORDER BY created_at, id",
+            (workday_id,),
+        ).fetchall():
+            specs.append(
+                {
+                    "notice_id": row["id"],
+                    "label": f"closure_notice {row['id']}",
+                    "roads": notice_roads(conn, row["id"]),
+                    "intervals": notice_intervals(conn, row["id"]),
+                }
+            )
+        return specs
+
+    def active_permit_specs(conn, workday_id: str, *, skip_permit_id: str | None = None) -> list[dict]:
+        specs = []
+        for row in conn.execute(
+            "SELECT * FROM permits WHERE workday_id=? AND status='active' "
+            "ORDER BY issued_at, id",
+            (workday_id,),
+        ).fetchall():
+            if skip_permit_id is not None and row["id"] == skip_permit_id:
+                continue
+            specs.append(
+                {
+                    "permit_id": row["id"],
+                    "label": f"permit {row['id']}",
+                    "roads": permit_roads(conn, row["id"]),
+                    "intervals": [
+                        {"start": int(row["start_min"]), "end": int(row["end_min"])}
+                    ],
+                }
+            )
+        return specs
+
+    def fixed_occupancy_specs(
+        conn, workday_id: str, *, skip_permit_id: str | None = None, skip_notice_id: str | None = None
+    ) -> list[dict]:
+        """当前所有固定占道（有效通告 + 已签发许可），用于冲突与连通性判定。"""
+        specs = []
+        for spec in active_notice_specs(conn, workday_id):
+            if spec["notice_id"] == skip_notice_id:
+                continue
+            specs.append(spec)
+        specs.extend(active_permit_specs(conn, workday_id, skip_permit_id=skip_permit_id))
+        return specs
+
+    def register_workday(conn, body: dict) -> dict:
+        workday_id = body.get("workday_id")
+        if workday_id is None or workday_id == "":
+            workday_id = new_id("day")
+        elif not isinstance(workday_id, str) or not workday_id.strip():
+            raise DomainError("workday_id 必须是非空字符串", 400)
+        else:
+            workday_id = workday_id.strip()
+            if conn.execute(
+                "SELECT 1 FROM workdays WHERE id=?", (workday_id,)
+            ).fetchone():
+                raise DomainError(f"工作日 {workday_id} 已登记，路网不可重复登记", 409)
+        network = works.parse_network(body)
+        conn.execute(
+            "INSERT INTO workdays(id, external_point, created_at) VALUES (?,?,?)",
+            (workday_id, network["external"], now_iso()),
+        )
+        conn.executemany(
+            "INSERT INTO road_segments(workday_id, road_id, endpoint_a, endpoint_b) "
+            "VALUES (?,?,?,?)",
+            [
+                (workday_id, rid, a, b)
+                for rid, (a, b) in sorted(network["roads"].items())
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO workday_entrances(workday_id, node_id) VALUES (?,?)",
+            [(workday_id, e) for e in network["entrances"]],
+        )
+        record_event(
+            conn,
+            "workday_registered",
+            {
+                "workday_id": workday_id,
+                "external_point": network["external"],
+                "road_count": len(network["roads"]),
+                "entrances": network["entrances"],
+            },
+        )
+        payload = workday_dict(conn, workday_id)
+        payload["entry_check"] = {
+            "all_entrances_reach_external": True,
+            "note": "登记时已校验：初始路网中每个出入口都能到达外部接入点",
+        }
+        return payload
+
+    def register_term(conn, workday_id: str, body: dict) -> dict:
+        valid_day(conn, workday_id)
+        case_id = body.get("case_id")
+        clause_id = body.get("clause_id")
+        if not case_id or not clause_id:
+            raise DomainError("case_id 与 clause_id 必填", 400)
+        case = get_case(conn, case_id)
+        if case["status"] != "opened":
+            raise DomainError(
+                f"子案 {case_id} 尚未开票公布（当前 {case['status']}），不能登记工程条款",
+                409,
+            )
+        opening = conn.execute(
+            "SELECT * FROM openings WHERE case_id=?", (case_id,)
+        ).fetchone()
+        if opening is None or not opening["passed"]:
+            raise DomainError(f"子案 {case_id} 未公布通过，不能登记工程条款", 409)
+        in_case = conn.execute(
+            "SELECT 1 FROM case_clauses WHERE case_id=? AND clause_id=?",
+            (case_id, clause_id),
+        ).fetchone()
+        if in_case is None:
+            raise DomainError(f"条款 {clause_id} 不属于已公布子案 {case_id}", 422)
+
+        network = load_network(conn, workday_id)
+        roads = works.parse_roads(
+            body.get("roads"), set(network["roads"]), "roads"
+        )
+        windows = works.parse_intervals(body.get("windows"), "windows")
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            raise DomainError("title 必须是字符串", 400)
+
+        term_id = new_id("term")
+        conn.execute(
+            "INSERT INTO work_terms(id, workday_id, case_id, clause_id, title, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (term_id, workday_id, case_id, clause_id, (title or "").strip() or None, now_iso()),
+        )
+        conn.executemany(
+            "INSERT INTO work_term_roads(term_id, road_id, seq) VALUES (?,?,?)",
+            [(term_id, rid, i) for i, rid in enumerate(roads)],
+        )
+        conn.executemany(
+            "INSERT INTO work_term_windows(term_id, seq, start_min, end_min) VALUES (?,?,?,?)",
+            [(term_id, i, w["start"], w["end"]) for i, w in enumerate(windows)],
+        )
+        record_event(
+            conn,
+            "work_term_registered",
+            {
+                "workday_id": workday_id,
+                "term_id": term_id,
+                "case_id": case_id,
+                "clause_id": clause_id,
+                "roads": roads,
+                "windows": windows,
+            },
+        )
+        return term_dict(conn, term_id)
+
+    def term_roads(conn, term_id: str) -> list[str]:
+        return [
+            r["road_id"]
+            for r in conn.execute(
+                "SELECT road_id FROM work_term_roads WHERE term_id=? ORDER BY seq",
+                (term_id,),
+            ).fetchall()
+        ]
+
+    def term_windows(conn, term_id: str) -> list[dict]:
+        return [
+            {"start": int(r["start_min"]), "end": int(r["end_min"])}
+            for r in conn.execute(
+                "SELECT start_min, end_min FROM work_term_windows WHERE term_id=? ORDER BY seq",
+                (term_id,),
+            ).fetchall()
+        ]
+
+    def term_dict(conn, term_id: str) -> dict:
+        row = conn.execute("SELECT * FROM work_terms WHERE id=?", (term_id,)).fetchone()
+        if row is None:
+            raise DomainError(f"工程条款 {term_id} 不存在", 404)
+        clause = conn.execute(
+            "SELECT code, text FROM clauses WHERE id=?", (row["clause_id"],)
+        ).fetchone()
+        permits = conn.execute(
+            "SELECT * FROM permits WHERE term_id=? ORDER BY issued_at, id",
+            (term_id,),
+        ).fetchall()
+        return {
+            "term_id": term_id,
+            "workday_id": row["workday_id"],
+            "case_id": row["case_id"],
+            "clause_id": row["clause_id"],
+            "clause_code": clause["code"] if clause else None,
+            "clause_text": clause["text"] if clause else None,
+            "title": row["title"],
+            "roads": term_roads(conn, term_id),
+            "windows": term_windows(conn, term_id),
+            "created_at": row["created_at"],
+            "permits": [
+                {
+                    "permit_id": p["id"],
+                    "status": p["status"],
+                    "start": int(p["start_min"]),
+                    "end": int(p["end_min"]),
+                }
+                for p in permits
+            ],
+        }
+
+    def register_notice(conn, workday_id: str, body: dict) -> dict:
+        valid_day(conn, workday_id)
+        network = load_network(conn, workday_id)
+        roads = works.parse_roads(body.get("roads"), set(network["roads"]), "roads")
+        intervals = works.parse_intervals(body.get("intervals"), "intervals")
+        notice_id = body.get("notice_id")
+        if notice_id is None or notice_id == "":
+            notice_id = new_id("closure")
+        elif not isinstance(notice_id, str) or not notice_id.strip():
+            raise DomainError("notice_id 必须是非空字符串", 400)
+        else:
+            notice_id = notice_id.strip()
+        if conn.execute("SELECT 1 FROM closure_notices WHERE id=?", (notice_id,)).fetchone():
+            raise DomainError(f"封路通告 {notice_id} 已存在", 409)
+
+        candidate = {"roads": roads, "intervals": intervals, "label": f"closure_notice {notice_id}"}
+        # 与已签发许可的占道冲突：整次登记拒绝
+        permit_specs = active_permit_specs(conn, workday_id)
+        conflicts = works.find_conflicts(candidate, permit_specs)
+        if conflicts:
+            raise DomainError(
+                "拟登记封路通告与已签发施工占道许可冲突，整次登记拒绝", 409, conflicts
+            )
+        # 与全部有效通告 + 已签发许可一起核对通行条件
+        failure = works.connectivity_failure(
+            network, active_notice_specs(conn, workday_id) + [candidate] + permit_specs
+        )
+        if failure is not None:
+            raise DomainError(
+                f"拟登记封路通告会使出入口 {failure['entrance']} 在 "
+                f"[{failure['start']}, {failure['end']}) 无法到达外部接入点，整次登记拒绝",
+                409,
+                failure,
+            )
+
+        at = now_iso()
+        conn.execute(
+            "INSERT INTO closure_notices(id, workday_id, status, revision, created_at, updated_at) "
+            "VALUES (?,?, 'active', 1, ?, ?)",
+            (notice_id, workday_id, at, at),
+        )
+        conn.executemany(
+            "INSERT INTO closure_notice_roads(notice_id, road_id, seq) VALUES (?,?,?)",
+            [(notice_id, rid, i) for i, rid in enumerate(roads)],
+        )
+        conn.executemany(
+            "INSERT INTO closure_notice_intervals(notice_id, seq, start_min, end_min) "
+            "VALUES (?,?,?,?)",
+            [(notice_id, i, iv["start"], iv["end"]) for i, iv in enumerate(intervals)],
+        )
+        record_event(
+            conn,
+            "closure_notice_registered",
+            {"workday_id": workday_id, "notice_id": notice_id, "roads": roads, "intervals": intervals},
+        )
+        return notice_dict(conn, conn.execute(
+            "SELECT * FROM closure_notices WHERE id=?", (notice_id,)
+        ).fetchone())
+
+    def replace_notice(conn, notice_id: str, body: dict) -> dict:
+        row = conn.execute(
+            "SELECT * FROM closure_notices WHERE id=?", (notice_id,)
+        ).fetchone()
+        if row is None:
+            raise DomainError(f"封路通告 {notice_id} 不存在", 404)
+        if row["status"] != "active":
+            raise DomainError(f"封路通告 {notice_id} 已撤销，不能整份更换", 409)
+        network = load_network(conn, row["workday_id"])
+        old_roads = notice_roads(conn, notice_id)
+        old_intervals = notice_intervals(conn, notice_id)
+        roads = (
+            works.parse_roads(body.get("roads"), set(network["roads"]), "roads")
+            if body.get("roads") is not None
+            else old_roads
+        )
+        intervals = (
+            works.parse_intervals(body.get("intervals"), "intervals")
+            if body.get("intervals") is not None
+            else old_intervals
+        )
+        expected_revision = body.get("expected_revision")
+        if expected_revision is not None:
+            if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+                raise DomainError("expected_revision 必须是整数", 400)
+            if expected_revision != int(row["revision"]):
+                raise DomainError(
+                    f"封路通告 {notice_id} 版本冲突：请求基于第 {expected_revision} 版，"
+                    f"当前为第 {row['revision']} 版",
+                    409,
+                )
+
+        candidate = {"roads": roads, "intervals": intervals, "label": f"closure_notice {notice_id}"}
+        permit_specs = active_permit_specs(conn, row["workday_id"])
+        conflicts = works.find_conflicts(candidate, permit_specs)
+        if conflicts:
+            raise DomainError(
+                "拟更换的封路通告与已签发施工占道许可冲突，整次变更拒绝，"
+                "原通告与许可保持有效",
+                409,
+                conflicts,
+            )
+        failure = works.connectivity_failure(
+            network,
+            [
+                s
+                for s in active_notice_specs(conn, row["workday_id"])
+                if s["notice_id"] != notice_id
+            ]
+            + [candidate]
+            + permit_specs,
+        )
+        if failure is not None:
+            raise DomainError(
+                f"拟更换的封路通告会使出入口 {failure['entrance']} 在 "
+                f"[{failure['start']}, {failure['end']}) 无法到达外部接入点，"
+                "整次变更拒绝，原通告与许可保持有效",
+                409,
+                failure,
+            )
+
+        at = now_iso()
+        conn.execute(
+            "INSERT INTO closure_notice_revisions(notice_id, revision, roads_json, "
+            "intervals_json, replaced_at) VALUES (?,?,?,?,?)",
+            (
+                notice_id,
+                int(row["revision"]),
+                json.dumps(old_roads, ensure_ascii=False),
+                json.dumps(old_intervals, ensure_ascii=False),
+                at,
+            ),
+        )
+        conn.execute(
+            "UPDATE closure_notices SET revision=revision+1, updated_at=? WHERE id=?",
+            (at, notice_id),
+        )
+        conn.execute("DELETE FROM closure_notice_roads WHERE notice_id=?", (notice_id,))
+        conn.execute("DELETE FROM closure_notice_intervals WHERE notice_id=?", (notice_id,))
+        conn.executemany(
+            "INSERT INTO closure_notice_roads(notice_id, road_id, seq) VALUES (?,?,?)",
+            [(notice_id, rid, i) for i, rid in enumerate(roads)],
+        )
+        conn.executemany(
+            "INSERT INTO closure_notice_intervals(notice_id, seq, start_min, end_min) "
+            "VALUES (?,?,?,?)",
+            [(notice_id, i, iv["start"], iv["end"]) for i, iv in enumerate(intervals)],
+        )
+        record_event(
+            conn,
+            "closure_notice_replaced",
+            {
+                "workday_id": row["workday_id"],
+                "notice_id": notice_id,
+                "old_roads": old_roads,
+                "old_intervals": old_intervals,
+                "new_roads": roads,
+                "new_intervals": intervals,
+                "new_revision": int(row["revision"]) + 1,
+            },
+        )
+        return notice_dict(conn, conn.execute(
+            "SELECT * FROM closure_notices WHERE id=?", (notice_id,)
+        ).fetchone())
+
+    def revoke_notice(conn, notice_id: str, body: dict) -> dict:
+        row = conn.execute(
+            "SELECT * FROM closure_notices WHERE id=?", (notice_id,)
+        ).fetchone()
+        if row is None:
+            raise DomainError(f"封路通告 {notice_id} 不存在", 404)
+        if row["status"] == "revoked":
+            return notice_dict(conn, row)  # 幂等
+        reason = body.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DomainError("reason（撤销原因）必填", 400)
+        conn.execute(
+            "UPDATE closure_notices SET status='revoked', revoked_at=?, revoke_reason=? "
+            "WHERE id=?",
+            (now_iso(), reason.strip(), notice_id),
+        )
+        record_event(
+            conn,
+            "closure_notice_revoked",
+            {"workday_id": row["workday_id"], "notice_id": notice_id, "reason": reason.strip()},
+        )
+        row = conn.execute("SELECT * FROM closure_notices WHERE id=?", (notice_id,)).fetchone()
+        payload = notice_dict(conn, row)
+        payload["note"] = "撤销只解除本通告的覆盖；其他重叠通告若仍有效则继续封闭"
+        return payload
+
+    def permit_roads(conn, permit_id: str) -> list[str]:
+        return [
+            r["road_id"]
+            for r in conn.execute(
+                "SELECT road_id FROM permit_roads WHERE permit_id=? ORDER BY seq",
+                (permit_id,),
+            ).fetchall()
+        ]
+
+    def permit_dict(conn, row) -> dict:
+        term = conn.execute("SELECT * FROM work_terms WHERE id=?", (row["term_id"],)).fetchone()
+        return {
+            "permit_id": row["id"],
+            "workday_id": row["workday_id"],
+            "application_id": row["application_id"],
+            "term_id": row["term_id"],
+            "case_id": row["case_id"],
+            "clause_id": row["clause_id"],
+            "term_title": term["title"] if term else None,
+            "roads": permit_roads(conn, row["id"]),
+            "start": int(row["start_min"]),
+            "end": int(row["end_min"]),
+            "interval": {"start": int(row["start_min"]), "end": int(row["end_min"])},
+            "status": row["status"],
+            "issued_at": row["issued_at"],
+            "revoked_at": row["revoked_at"],
+            "revoke_reason": row["revoke_reason"],
+        }
+
+    def issue_permits(conn, workday_id: str, body: dict) -> dict:
+        valid_day(conn, workday_id)
+        network = load_network(conn, workday_id)
+        raw_apps = body.get("applications")
+        if not isinstance(raw_apps, list) or not raw_apps:
+            raise DomainError("applications 必须是非空数组（一次签发的整批申请）", 400)
+
+        parsed_apps: list[dict] = []
+        for i, raw in enumerate(raw_apps):
+            if not isinstance(raw, dict):
+                raise DomainError(f"applications[{i}] 必须是对象", 400)
+            term_id = works.validate_ref_id(
+                raw.get("term_id"), f"applications[{i}].term_id"
+            )
+            term = conn.execute(
+                "SELECT * FROM work_terms WHERE id=?", (term_id,)
+            ).fetchone()
+            if term is None:
+                raise DomainError(f"工程条款 {term_id} 不存在", 404)
+            if term["workday_id"] != workday_id:
+                raise DomainError(
+                    f"工程条款 {term_id} 属于工作日 {term['workday_id']}，"
+                    f"不能用于 {workday_id} 的申请",
+                    422,
+                )
+            parsed_apps.append(
+                works.parse_application(
+                    raw,
+                    known_roads=set(network["roads"]),
+                    term_roads=term_roads(conn, term_id),
+                    term_windows=term_windows(conn, term_id),
+                    index=i,
+                )
+            )
+
+        fixed = fixed_occupancy_specs(conn, workday_id)
+        chosen = works.solve_batch(network, parsed_apps, fixed)
+        if chosen is None:
+            diagnostics = works.describe_no_solution(network, parsed_apps, fixed)
+            raise DomainError(
+                "无法为整批申请找到可行的施工占道安排，整批不签发任何许可",
+                409,
+                diagnostics,
+            )
+
+        at = now_iso()
+        permits: list[dict] = []
+        for app, rank in zip(parsed_apps, chosen):
+            window = app["windows"][rank]
+            app_id = new_id("app")
+            permit_id = new_id("permit")
+            conn.execute(
+                "INSERT INTO work_applications(id, workday_id, term_id, seq, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (app_id, workday_id, app["term_id"], app["index"], at),
+            )
+            conn.execute(
+                """
+                INSERT INTO permits(id, workday_id, application_id, term_id, case_id,
+                                    clause_id, start_min, end_min, status, issued_at)
+                VALUES (?,?,?,?,
+                        (SELECT case_id FROM work_terms WHERE id=?),
+                        (SELECT clause_id FROM work_terms WHERE id=?),
+                        ?,?, 'active', ?)
+                """,
+                (
+                    permit_id, workday_id, app_id, app["term_id"], app["term_id"],
+                    app["term_id"], window["start"], window["end"], at,
+                ),
+            )
+            conn.executemany(
+                "INSERT INTO permit_roads(permit_id, road_id, seq) VALUES (?,?,?)",
+                [(permit_id, rid, i) for i, rid in enumerate(app["roads"])],
+            )
+            permits.append(permit_id)
+        record_event(
+            conn,
+            "permits_issued",
+            {
+                "workday_id": workday_id,
+                "permit_ids": permits,
+                "applications": [
+                    {
+                        "term_id": app["term_id"],
+                        "roads": app["roads"],
+                        "chosen_window_index": rank,
+                        "start": app["windows"][rank]["start"],
+                        "end": app["windows"][rank]["end"],
+                    }
+                    for app, rank in zip(parsed_apps, chosen)
+                ],
+            },
+        )
+        return {
+            "workday_id": workday_id,
+            "issued_count": len(permits),
+            "batch_accepted": True,
+            "permits": [
+                permit_dict(
+                    conn,
+                    conn.execute("SELECT * FROM permits WHERE id=?", (p,)).fetchone(),
+                )
+                for p in permits
+            ],
+            "selection": [
+                {
+                    "application_index": app["index"],
+                    "term_id": app["term_id"],
+                    "chosen_window_index": rank,
+                    "window": app["windows"][rank],
+                    "alternative_count": len(app["windows"]),
+                }
+                for app, rank in zip(parsed_apps, chosen)
+            ],
+            "note": "按申请顺序逐项比较备选时段位置，取排在最前的可行组合；"
+                    "整批共同判定，不可行则一份也不签发",
+        }
+
+    def revoke_permit(conn, permit_id: str, body: dict) -> dict:
+        row = conn.execute("SELECT * FROM permits WHERE id=?", (permit_id,)).fetchone()
+        if row is None:
+            raise DomainError(f"施工占道许可 {permit_id} 不存在", 404)
+        if row["status"] == "revoked":
+            return permit_dict(conn, row)  # 幂等
+        reason = body.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DomainError("reason（撤销原因）必填", 400)
+        conn.execute(
+            "UPDATE permits SET status='revoked', revoked_at=?, revoke_reason=? WHERE id=?",
+            (now_iso(), reason.strip(), permit_id),
+        )
+        record_event(
+            conn,
+            "permit_revoked",
+            {"workday_id": row["workday_id"], "permit_id": permit_id, "reason": reason.strip()},
+        )
+        payload = permit_dict(
+            conn, conn.execute("SELECT * FROM permits WHERE id=?", (permit_id,)).fetchone()
+        )
+        payload["note"] = "其他已签发许可保持原时段；本许可占用的道路即时解除"
+        return payload
+
+    def workday_overview(conn, workday_id: str, permit_status: str | None, notice_status: str | None) -> dict:
+        valid_day(conn, workday_id)
+        permit_sql = "SELECT * FROM permits WHERE workday_id=?"
+        params: list[Any] = [workday_id]
+        if permit_status:
+            permit_sql += " AND status=?"
+            params.append(permit_status)
+        permit_sql += " ORDER BY issued_at, id"
+        notice_sql = "SELECT * FROM closure_notices WHERE workday_id=?"
+        nparams: list[Any] = [workday_id]
+        if notice_status:
+            notice_sql += " AND status=?"
+            nparams.append(notice_status)
+        notice_sql += " ORDER BY created_at, id"
+        terms = conn.execute(
+            "SELECT id FROM work_terms WHERE workday_id=? ORDER BY created_at, id",
+            (workday_id,),
+        ).fetchall()
+        return {
+            "workday_id": workday_id,
+            "network": workday_dict(conn, workday_id),
+            "terms": [term_dict(conn, t["id"]) for t in terms],
+            "closure_notices": [
+                notice_dict(conn, r)
+                for r in conn.execute(notice_sql, nparams).fetchall()
+            ],
+            "permits": [
+                permit_dict(conn, r) for r in conn.execute(permit_sql, params).fetchall()
+            ],
+        }
+
+    def occupancy_at(conn, workday_id: str, minute: int) -> dict:
+        valid_day(conn, workday_id)
+        if isinstance(minute, bool) or not isinstance(minute, int):
+            raise DomainError("minute 必须是整数", 400)
+        if not (0 <= minute <= works.MINUTES_PER_DAY):
+            raise DomainError(
+                f"minute 必须在 0..{works.MINUTES_PER_DAY} 之间", 400
+            )
+        network = load_network(conn, workday_id)
+        permit_specs = active_permit_specs(conn, workday_id)
+        notice_specs = active_notice_specs(conn, workday_id)
+        closed = works.blocked_roads_at(notice_specs, minute)
+        occupied = works.blocked_roads_at(permit_specs, minute)
+        return {
+            "workday_id": workday_id,
+            "minute": minute,
+            "external_point": network["external"],
+            "closed_by_notices": sorted(closed),
+            "occupied_by_permits": sorted(occupied),
+            "blocked_roads": sorted(closed | occupied),
+            "entrances": works.all_paths_at(network, notice_specs + permit_specs, minute)["entrances"],
+        }
+
+    def workday_check(conn, workday_id: str) -> dict:
+        """全天连通性核对：当前有效通告 + 已签发许可下的每个时段。"""
+        valid_day(conn, workday_id)
+        network = load_network(conn, workday_id)
+        specs = fixed_occupancy_specs(conn, workday_id)
+        failure = works.connectivity_failure(network, specs)
+        boundaries = works.segment_boundaries(specs)
+        segments = []
+        for i in range(len(boundaries) - 1):
+            if boundaries[i] >= boundaries[i + 1]:
+                continue
+            blocked = works.blocked_roads_at(specs, boundaries[i])
+            segments.append(
+                {
+                    "start": boundaries[i],
+                    "end": boundaries[i + 1],
+                    "blocked_roads": sorted(blocked),
+                    "all_reachable": works.all_paths_at(
+                        network, specs, boundaries[i]
+                    )["all_reachable"],
+                }
+            )
+        return {
+            "workday_id": workday_id,
+            "external_point": network["external"],
+            "checked": "有效封路通告 ∪ 已签发许可，按道路集合变化的时段逐段核对",
+            "all_entrances_reachable_all_day": failure is None,
+            "first_failure": failure,
+            "segments": segments,
+        }
 
     def create_deferred_material(conn, body: dict, proposal_id: str, case_id: str):
         kind = body.get("kind")
